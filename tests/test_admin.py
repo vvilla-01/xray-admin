@@ -2,7 +2,9 @@
 import copy
 import hashlib
 import importlib.util
+import io
 import json
+import tarfile
 from pathlib import Path
 import secrets
 import tempfile
@@ -219,6 +221,200 @@ class DeviceTests(unittest.TestCase):
         for address in ("http://github.com", "https://github.com.example.org", "file:///tmp/"):
             with self.assertRaises(app.Problem):
                 app.trusted_url(address)
+
+
+class AdminUpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.g = mock.Mock(root=self.root, demo=False)
+        self.screen = object.__new__(app.Screen)
+        self.screen.g = self.g
+        self.screen.busy = mock.Mock()
+        self.screen.page = mock.Mock()
+        self.screen.prompt = mock.Mock()
+        self.screen.confirm = mock.Mock()
+        self.version = "9.10.2"
+        self.base = app.ADMIN_RELEASES + "/download/v" + self.version + "/"
+        self.key = "Xray-Admin-" + self.version + "-ML-DSA-87.pem"
+        self.archive = "xray-admin-" + self.version + "-signed.tar.gz"
+        self.files = {self.key: b"public key", self.archive: b"archive",
+                      self.archive + ".mldsa87": b"s" * 4627}
+        self.assets = [{"name": n, "size": len(b), "state": "uploaded", "browser_download_url": self.base + n,
+                        "digest": "sha256:" + hashlib.sha256(b).hexdigest()} for n, b in self.files.items()]
+        self.meta = dict(prerelease=False, draft=False, tag_name="v"+self.version, assets=self.assets)
+        self.pin = hashlib.sha256(self.files[self.key]).hexdigest()
+
+    def fetch(self, address, limit):
+        if address == app.ADMIN_API:
+            return app.packed(self.meta)
+        self.assertTrue(address.startswith(self.base))
+        return self.files[address[len(self.base):]]
+
+    def test_menu_is_local_and_demo_never_contacts_github(self):
+        with mock.patch.object(app, "github_bytes") as get:
+            self.screen.page.side_effect = app.Cancel
+            with self.assertRaises(app.Cancel):
+                self.screen.admin_menu()
+            self.screen.page.side_effect = ["r"]
+            with self.assertRaisesRegex(app.Problem, "No manager backups"):
+                self.screen.admin_menu()
+            self.g.demo = True
+            self.screen.page.side_effect = ["c", "\r"]
+            self.screen.admin_menu()
+            get.assert_not_called()
+
+    def test_launch_refresh_and_help_remain_offline(self):
+        cfg = app.demo_config()
+        self.g.load.return_value = app.packed(cfg), cfg
+        self.g.release = "sample"
+        self.g.backup_list.return_value = []
+        self.g.saved_profile.return_value = None
+        window = mock.Mock()
+        window.getmaxyx.return_value = (24, 80)
+        # Simulate idle refreshes, reload, help, opening and leaving the admin menu, then quit.
+        window.get_wch.side_effect = [None, None, "f", "?", "\r", "m", app.ESC, "q"]
+        with mock.patch.object(app, "github_bytes") as get, mock.patch.object(app.cu, "has_colors", return_value=False), \
+                mock.patch.object(app.time, "monotonic", side_effect=iter(range(0, 1000, 20))):
+            screen = app.Screen(window, self.g)
+            screen.run()
+            self.assertGreater(self.g.active.call_count, 2)
+            get.assert_not_called()
+            self.g.restart.assert_not_called()
+
+    def test_manual_check_does_not_download_or_install(self):
+        for version, available in (("9.10.2", True), (app.VERSION, False), ("1.0.0", False)):
+            with self.subTest(version=version), mock.patch.object(app, "github_bytes", side_effect=self.fetch) as get:
+                self.meta["tag_name"] = "v" + version
+                self.screen.page.side_effect = ["c", "\r"]
+                self.assertIsNone(self.screen.admin_menu())
+                get.assert_called_once_with(app.ADMIN_API, 1024 * 1024)
+                text = self.screen.page.call_args.args[1][0][0]
+                self.assertEqual(text, "Update available" if available else "No newer stable release found.")
+                self.screen.confirm.assert_not_called()
+                self.screen.prompt.assert_not_called()
+        self.g.restart.assert_not_called()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_cli_check_does_not_open_gateway_or_trigger_core_updater(self):
+        with mock.patch.object(app, "github_bytes", side_effect=self.fetch) as get, \
+                mock.patch.object(app, "Gateway") as gateway, mock.patch.object(app, "release_info") as core, \
+                mock.patch.object(app.sys, "argv", ["xray-admin", "--check-admin-update"]), \
+                mock.patch.object(app.sys, "stdout", new_callable=io.StringIO) as out, \
+                mock.patch.object(app.resource, "setrlimit"), mock.patch.object(app.os, "umask"), \
+                mock.patch.dict(app.os.environ):
+            app.main()
+            self.assertIn("Update available", out.getvalue())
+            self.assertIn(self.version, out.getvalue())
+            get.assert_called_once_with(app.ADMIN_API, 1024 * 1024)
+            core.assert_not_called()
+            gateway.assert_not_called()
+
+    def test_stable_versions_only(self):
+        self.assertGreater(app.vernum("1.10.0"), app.vernum("1.9.20"))
+        for overrides in (dict(prerelease=True), dict(draft=True), dict(tag_name="v1.5.0-rc"),
+                          dict(tag_name="v1.05.0"), dict(tag_name="../main"), dict(tag_name=3)):
+            with mock.patch.object(app, "github_bytes", return_value=app.packed(dict(self.meta, **overrides))):
+                with self.assertRaises(app.Problem):
+                    app.admin_release()
+        for v in (app.VERSION, "1.0.0"):
+            with self.assertRaisesRegex(app.Problem, "newer"):
+                app.admin_bundle(v, self.assets)
+
+    def test_asset_metadata(self):
+        for change in (dict(size=0), dict(size=app.LIMIT+1), dict(size=True), dict(digest="sha256:x"),
+                       dict(browser_download_url="https://github.com/another/repo"), dict(state="new")):
+            with self.assertRaises(app.Problem):
+                app.admin_bundle(self.version, [dict(self.assets[0], **change)] + self.assets[1:])
+        for assets in (self.assets[:2], self.assets*2, None):
+            with self.assertRaises(app.Problem):
+                app.admin_bundle(self.version, assets)
+
+    def test_pin_and_signature_checked_before_unpacking(self):
+        with mock.patch.object(app, "github_bytes", side_effect=self.fetch) as get, \
+                mock.patch.object(app, "admin_script") as extract, \
+                mock.patch.object(app.subprocess, "run", return_value=mock.Mock(returncode=1)) as verify:
+            with self.assertRaisesRegex(app.Problem, "64-character"):
+                app.verified_admin(self.version, self.assets, "")
+            get.assert_not_called()
+            with self.assertRaisesRegex(app.Problem, "fingerprint"):
+                app.verified_admin(self.version, self.assets, "0"*64)
+            self.assertEqual(get.call_count, 1)
+            verify.assert_not_called()
+            with self.assertRaisesRegex(app.Problem, "signature verification"):
+                app.verified_admin(self.version, self.assets, self.pin)
+            self.assertIn("-verify", verify.call_args.args[0])
+            extract.assert_not_called()
+            self.files[self.archive] = b"changed"
+            with self.assertRaisesRegex(app.Problem, "SHA-256 mismatch"):
+                app.verified_admin(self.version, self.assets, self.pin)
+            extract.assert_not_called()
+
+    def test_unsigned_or_unexpected_members_never_extracted_to_disk(self):
+        name = "xray-admin-" + self.version + "/xray-admin.py"
+        def archive(names, link=False):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as bundle:
+                for entry in names:
+                    item = tarfile.TarInfo(entry)
+                    if link:
+                        item.type, item.linkname = tarfile.SYMTYPE, "other"
+                    else:
+                        item.size = 3
+                    bundle.addfile(item, io.BytesIO(b"abc"))
+            return buf.getvalue()
+        self.assertEqual(app.admin_script(archive([name]), self.version), b"abc")
+        for data in (b"garbage", archive([name, name]), archive([name], True), archive(["/tmp/x"]),
+                     archive([name, name + "/../other"]), archive([]), archive([name + ".old"])):
+            with self.assertRaises(app.Problem):
+                app.admin_script(data, self.version)
+
+    def test_cancelling_after_verification_keeps_installed_manager(self):
+        self.screen.page.side_effect = ["c", "i"]
+        self.screen.prompt.return_value = self.pin
+        self.screen.confirm.side_effect = app.Cancel
+        with mock.patch.object(app, "github_bytes", side_effect=self.fetch), \
+                mock.patch.object(app, "admin_identity"), mock.patch.object(app, "switch_admin") as switch, \
+                mock.patch.object(app, "verified_admin", return_value=b"test") as verified:
+            with self.assertRaises(app.Cancel):
+                self.screen.admin_menu()
+            verified.assert_called_once_with(self.version, self.assets, self.pin)
+            switch.assert_not_called()
+
+    def test_backup_hash_and_post_install_rollback(self):
+        path = self.root / "xray-admin"
+        path.write_bytes(b"old")
+        path.chmod(0o755)
+        with mock.patch.object(app, "ADMIN_PATH", path), \
+                mock.patch.object(app, "admin_identity", return_value=123), \
+                mock.patch.object(app, "admin_version_ok", side_effect=[True, True, False, True]), \
+                mock.patch.object(app, "cmd", return_value=mock.Mock(returncode=0)):
+            with self.assertRaisesRegex(app.Problem, "Restored"):
+                app.switch_admin(self.g, 123, self.version, b"candidate")
+        self.assertEqual(path.read_bytes(), b"old")
+        backup, = app.admin_backups(self.g)
+        self.assertEqual(app.previous_admin(self.g, backup), (app.VERSION, b"old"))
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        backup.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(app.Problem, "hash mismatch"):
+            app.previous_admin(self.g, backup)
+        self.g.restart.assert_not_called()
+
+    def test_failed_stage_never_replaces_manager(self):
+        path = self.root / "xray-admin"
+        path.write_bytes(b"keep")
+        path.chmod(0o755)
+        with mock.patch.object(app, "ADMIN_PATH", path), \
+                mock.patch.object(app, "admin_identity", return_value=123), \
+                mock.patch.object(app, "admin_version_ok", return_value=True), \
+                mock.patch.object(app, "cmd", return_value=mock.Mock(returncode=1)):
+            with self.assertRaisesRegex(app.Problem, "changed"):
+                app.switch_admin(self.g, 321, self.version, b"bad")
+            with self.assertRaisesRegex(app.Problem, "isolated test"):
+                app.switch_admin(self.g, 123, self.version, b"bad")
+        self.assertEqual(path.read_bytes(), b"keep")
+        self.assertEqual(list(self.root.iterdir()), [path])
 
 
 if __name__ == "__main__":

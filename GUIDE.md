@@ -1,6 +1,6 @@
-# Xray Admin 1.2.0
+# Xray Admin 1.3.0
 
-Xray Admin is a keyboard-driven Linux terminal app for a VLESS + REALITY gateway. Issue a separate credential for each device, scan a profile into v2rayNG, manage device-specific onion routes and update Xray-core from the same terminal.
+Xray Admin is a keyboard-driven Linux terminal app for a VLESS + REALITY gateway. Issue a separate credential for each device, scan a profile into v2rayNG, manage device-specific onion routes and update Xray-core or the manager from the same terminal. Both release checks are manual.
 
 ## Try the demo
 
@@ -24,6 +24,7 @@ This release targets a specific gateway layout. It does not provision a new serv
 | Inbound | One `vless-in` inbound using RAW/TCP and REALITY, with a `users` or `clients` list |
 | Device routing | A shared `.onion` fallback rule using the flat SOCKS outbound `onion` with just `address` and `port` in its settings. Adding devices depends on this layout |
 | Core updater | Linux amd64, root-owned `/usr/local/bin/xray`, and a running service whose main process executes that file |
+| Manager installation and rollback | Root-owned `/usr/local/sbin/xray-admin` on Linux. The file and its parent directories must be protected against writes by group and others. Verifying a new release requires `/usr/bin/openssl` with ML-DSA-87 support (OpenSSL 3.5+) |
 | Public key setup | `/usr/bin/openssl`. ML-KEM and ML-DSA derivation generally need OpenSSL 3.5+ with the relevant algorithms enabled |
 
 Keep a separate console or administration session available. Changes to devices, config restores and core installations restart Xray and interrupt active connections. Opening the app, viewing profiles, configuring shared client parameters and running checks do not restart the service.
@@ -40,7 +41,9 @@ install -o root -g root -m 0755 xray-admin.py /usr/local/sbin/xray-admin &&
 
 If the check succeeds and your configuration matches the supported layout, launch `/usr/local/sbin/xray-admin`. The manager stores its state under `/var/lib/xray-admin/`. Installing over a prior version of the manager retains that directory. To remove only the manager, remove its executable and keep the data directory until you have reviewed the backups.
 
-## Upgrade the manager from 1.1.0
+## Upgrade the manager from an earlier version
+
+Install 1.3.0 once to get the **M** menu. You can upgrade directly from 1.0, 1.1 or 1.2. On later upgrades you can use the [manual updater](#manual-manager-updates).
 
 Close the running manager. Verify the signed archive as an ordinary user, then run the following in a root shell from the extracted directory. It verifies the staged copy and checks the configuration before replacing the manager. It keeps your profiles, backups and device records. The upgrade itself does not restart Xray.
 
@@ -53,11 +56,12 @@ Close the running manager. Verify the signed archive as an ordinary user, then r
   stage=$(mktemp -d ./.admin.XXXXXXXX)
   trap 'rm -f "$stage/xray-admin" && rmdir "$stage"' EXIT
   install -o root -g root -m 0755 "$src" "$stage/xray-admin"
-  echo "e95a8401308ffdb6890b6c2122581c1a58f844a1f2871c19b6d7c360e9dfc1a1  $stage/xray-admin" | sha256sum -c -
+  echo "da5eb38e68cb449d9a5352f0e106fd4058863ea092c883e3880c8822a8657db4  $stage/xray-admin" | sha256sum -c -
   "$stage/xray-admin" --check
   old=$(mktemp /root/xray-admin.previous.XXXXXXXX)
   cp -p ./xray-admin "$old"
   printf 'Previous manager saved at %s\n' "$old"
+  printf 'To restore, run install -o root -g root -m 0755 %s /usr/local/sbin/xray-admin\n' "$old"
   mv -fT "$stage/xray-admin" ./xray-admin
   ./xray-admin --version
 )
@@ -98,6 +102,7 @@ Select a device and press **N**. Enter a unique label, review how many routing r
 | **B** | Open backup and restore. **B** creates another snapshot and **Enter** restores a selected whole config |
 | **T**, **F** | Test the active config or reload the file after external edits |
 | **U** | Check releases, upgrade Xray-core or restore a saved core |
+| **M** | Manage Xray Admin itself. **C** checks for a newer version and **R** restores a local manager backup |
 | **?**, **Q** | Help or exit |
 
 The device view shows the server record and generated client settings. It cannot see overrides saved on the phone. A dedicated onion route uses distinct SOCKS credentials and a rule ahead of the shared fallback. Stream isolation depends on the receiving Tor SocksPort configuration. Removing a device prunes a recognized exclusive route and retains a referenced outbound. Ambiguous routing requires manual review.
@@ -124,6 +129,19 @@ For a phone that already trusts a workstation for USB debugging, run the same SS
 
 ## Updates and recovery
 
+### Manual manager updates
+
+Opening the app, refreshing the service status and opening **M** are all local. There is no startup check, background poll, scheduled job or automatic install. Demo mode disables release checks.
+
+1. Press **M → C** to request the latest stable release from [Xray Admin on GitHub](https://github.com/vvilla-01/xray-admin/releases). The result compares the installed and published versions. **Enter** or **Esc** returns without downloading any release files. For the same check from a shell, run `xray-admin --check-admin-update` without root. This command only reads release metadata.
+2. If a newer release is available, review the release notes. Obtain the **SHA-256 of that version's public PEM file** from a trusted separate source. Each release uses a separate signing key. Someone who can replace the bundle on GitHub could also replace a key or checksum downloaded with it. If you have no independent fingerprint, stop here.
+3. Press **I** and paste the 64 hexadecimal digits of the fingerprint. The manager checks the key against your value, checks available GitHub SHA-256 digests and verifies the detached ML-DSA-87 archive signature. It reads just the manager script from the verified bundle. No gateway secrets are needed.
+4. Review the target version and script checksum. Press **Y**, then type `YES` to proceed. The manager checks the staged version, runs an isolated demo test, saves a private copy of the previous executable and replaces it atomically. It checks the installed version and attempts to restore the old copy if that check fails. The session closes on success. Start `xray-admin` again. Xray keeps running and its configuration, device credentials and profiles stay in place.
+
+Use **M → R** to restore a numbered backup offline. The manager checks the backup hash and tests the selected version before switching. Restoring a version older than 1.3.0 removes the **M** menu. Backups made by the shell upgrade above are separate and use the printed restore command.
+
+### Xray-core updates
+
 - `xray-admin --check-update` compares the installed core with the latest stable GitHub release.
 - **U → L** checks the latest stable release. **U → T** selects a specific newer published stable version. Installation requires confirmation. Review the [release notes](https://github.com/XTLS/Xray-core/releases) first.
 - **U → R** restores a locally saved binary offline if it passes the current config test. **B** restores a whole config separately. A config restore can revoke recent changes or reactivate previous credentials.
@@ -137,6 +155,7 @@ If a jail runs a wrapper or a different executable, the updater stops before rep
 | `profile.json` | Shared client settings tied to the server parameters |
 | `backups/` | Whole configuration backups with server secrets and old credentials |
 | `cores/` | Local executable backups used for rollback |
+| `managers/` | Private Xray Admin backups for **M → R** |
 | `exports/` | Explicitly exported PNG, link and JSON files |
 
 Backups persist until you remove them. Protect screenshots, exported links, QR codes, clipboard contents and diagnostic output as credentials. Never attach a real config or share link to a public issue.

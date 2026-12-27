@@ -8,6 +8,7 @@ import copy
 import curses as cu
 import datetime
 import fcntl
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -23,6 +24,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import time
@@ -40,7 +42,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 DEFAULT = Path("/usr/local/etc/xray/config.json")
 STATE = Path("/var/lib/xray-admin")
 VISION = "xtls-rprx-vision"
@@ -775,7 +777,7 @@ def demo_config():
 
 
 
-# Built-in Xray-core updater. All downloads are manual and restricted to GitHub.
+# Release downloads are manual and restricted to GitHub.
 
 CORE_PATH = Path("/usr/local/bin/xray")
 RELEASES = "https://github.com/XTLS/Xray-core/releases"
@@ -994,7 +996,7 @@ def staged_binary(path, data):
         for attr in os.listxattr(path):
             if attr.startswith(("security.","system.posix_acl_")):
                 require(os.getxattr(temp,attr)==os.getxattr(path,attr),
-                        "Unable to preserve Xray executable attributes.")
+                        "Unable to preserve executable attributes.")
         with temp.open("rb") as f:
             os.fsync(f.fileno())
         yield temp
@@ -1059,6 +1061,194 @@ def switch_core(gw, raw, version, binary, original, action=None):
                 signal.pthread_sigmask(signal.SIG_SETMASK,mask)
     return recovery, config_backup
 
+
+
+# Manager releases. A check reads only metadata, and only on an explicit request.
+ADMIN_PATH = Path("/usr/local/sbin/xray-admin")
+ADMIN_REPO = "vvilla-01/xray-admin"
+ADMIN_RELEASES = "https://github.com/" + ADMIN_REPO + "/releases"
+ADMIN_API = "https://api.github.com/repos/" + ADMIN_REPO + "/releases/latest"
+ADMIN_VER = r"[1-9][0-9]{0,3}(?:\.(?:0|[1-9][0-9]{0,2})){2}"
+ADMIN_BACKUP = re.compile(r"([0-9]{8}-[0-9]{6}-[0-9a-f]{6})-xray-admin-(" +
+                          ADMIN_VER + r")-([0-9a-f]{64})\.py")
+MAX_SCRIPT = 2 * 1024 * 1024
+
+
+def admin_release():
+    meta = strict_json(github_bytes(ADMIN_API, 1024 * 1024))
+    require(isinstance(meta, dict) and meta.get("prerelease") is False and meta.get("draft") is False,
+            "Expected a published stable Xray Admin release.")
+    tag = meta.get("tag_name")
+    require(isinstance(tag, str) and re.fullmatch("v" + ADMIN_VER, tag),
+            "Unexpected Xray Admin release tag.")
+    return tag[1:], meta.get("assets")
+
+
+def admin_bundle(version, assets):
+    require(re.fullmatch(ADMIN_VER, version) and vernum(version) > vernum(VERSION),
+            "Only a newer stable manager can be installed. Use R for a local rollback.")
+    require(isinstance(assets, list), "Missing manager release assets.")
+    base = ADMIN_RELEASES + "/download/v" + version + "/"
+    archive = "xray-admin-" + version + "-signed.tar.gz"
+    result = []
+    for name, limit in (("Xray-Admin-" + version + "-ML-DSA-87.pem", 16384),
+                        (archive + ".mldsa87", 4627), (archive, LIMIT)):
+        item = one((a for a in assets if isinstance(a, dict) and a.get("name") == name),
+                   "Missing or duplicate signed release asset. Check the release page.")
+        size, digest = item.get("size"), item.get("digest")
+        require(item.get("state") == "uploaded" and item.get("browser_download_url") == base + name
+                and type(size) is int and 0 < size <= limit,
+                "Invalid manager release asset location, status or size.")
+        require(digest is None or (isinstance(digest, str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", digest)), "Invalid GitHub asset digest.")
+        result.append((base + name, size, digest))
+    return result
+
+
+def admin_asset(asset):
+    address, size, digest = asset
+    data = github_bytes(address, size)
+    require(len(data) == size and (digest is None or "sha256:" + hashlib.sha256(data).hexdigest() == digest),
+            "Manager release asset size or SHA-256 mismatch.")
+    return data
+
+
+def admin_script(archive, version):
+    """Read one regular member in memory. Never extract an archive into the filesystem."""
+    prefix = "xray-admin-" + version + "/"
+    target = prefix + "xray-admin.py"
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(archive)) as zipped:
+            contents = zipped.read(LIMIT + 1)
+        require(len(contents) <= LIMIT, "Uncompressed manager bundle is too large.")
+        with tarfile.open(fileobj=io.BytesIO(contents), mode="r:") as bundle:
+            seen = set()
+            script = None
+            for member in bundle:
+                name = member.name
+                require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and member.sparse is None
+                        and name.startswith(prefix) and name not in seen and len(seen) < 128
+                        and not any(p in ("", ".", "..") for p in name.split("/"))
+                        and 0 <= member.size <= LIMIT, "Unexpected manager archive entry.")
+                seen.add(name)
+                if name == target:
+                    require(0 < member.size <= MAX_SCRIPT, "Unexpected manager script size.")
+                    with bundle.extractfile(member) as stream:
+                        script = stream.read(MAX_SCRIPT + 1)
+                    require(len(script) == member.size, "Truncated manager script.")
+            require(script is not None, "Manager script missing from bundle.")
+            return script
+    except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error, OverflowError, RecursionError):
+        raise Problem("Invalid manager archive.") from None
+
+
+def verified_admin(version, assets, fingerprint):
+    require(re.fullmatch(r"[a-fA-F0-9]{64}", fingerprint),
+            "Enter the complete 64-character SHA-256 of the trusted public key file.")
+    key_info, sig_info, archive_info = admin_bundle(version, assets)
+    public = admin_asset(key_info)
+    require(hashlib.sha256(public).hexdigest() == fingerprint.lower(),
+            "Public key fingerprint mismatch. No script downloaded.")
+    signature = admin_asset(sig_info)
+    require(len(signature) == 4627, "Invalid ML-DSA-87 signature size.")
+    archive = admin_asset(archive_info)
+    with tempfile.TemporaryDirectory(prefix="xray-admin-verify-") as td:
+        folder = Path(td)
+        for name, data in (("key.pem", public), ("archive.sig", signature), ("archive", archive)):
+            write_private(folder / name, data)
+        try:
+            check = subprocess.run(
+                ["/usr/bin/openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
+                 "-inkey", "key.pem", "-in", "archive", "-sigfile", "archive.sig"],
+                cwd=td, env={"PATH": "/usr/bin:/bin", "OPENSSL_CONF": "/dev/null"},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=20, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Problem("OpenSSL could not verify the manager. Check /usr/bin/openssl.") from None
+        require(check.returncode == 0, "Manager signature verification failed. "
+                "Check the release files and ML-DSA-87 support in OpenSSL 3.5+.")
+    return admin_script(archive, version)
+
+
+def admin_backups(gw):
+    folder = gw.root / "managers"
+    if not folder.exists():
+        return []
+    mkdir_safe(folder)
+    return sorted((p for p in folder.iterdir() if ADMIN_BACKUP.fullmatch(p.name)),
+                  key=lambda p: p.lstat().st_mtime_ns, reverse=True)
+
+
+def previous_admin(gw, path):
+    match = ADMIN_BACKUP.fullmatch(path.name)
+    require(path.parent == gw.root / "managers" and match, "Unexpected manager backup path.")
+    mkdir_safe(path.parent)
+    st = path.lstat()
+    require(st.st_uid == os.geteuid() and not st.st_mode & 0o077, "Unsafe manager backup permissions.")
+    data = read_bytes(path)
+    require(hashlib.sha256(data).hexdigest() == match[3], "Manager backup hash mismatch.")
+    return match[2], data
+
+
+def admin_identity(gw):
+    require(not gw.demo and os.geteuid() == 0 and Path(__file__).absolute() == ADMIN_PATH,
+            "Run the installed /usr/local/sbin/xray-admin as root to replace it.")
+    for parent in ADMIN_PATH.parents:
+        st = parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+                "Manager directories must be trusted and owned by root.")
+    st = ADMIN_PATH.lstat()
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == 0
+            and not st.st_mode & 0o6022 and st.st_mode & 0o100 and 0 < st.st_size <= MAX_SCRIPT,
+            "Expected one root-owned manager executable without writable group or other access.")
+    return binary_id(ADMIN_PATH)
+
+
+def admin_version_ok(path, version):
+    result = cmd([str(path), "--version"])
+    return result and result.returncode == 0 and result.stdout.strip() == ("xray-admin " + version).encode()
+
+
+def switch_admin(gw, original, version, script):
+    """Replace only the manager. The running manager owns the gateway lock throughout."""
+    path = ADMIN_PATH
+    require(re.fullmatch(ADMIN_VER, version) and version != VERSION and 0 < len(script) <= MAX_SCRIPT,
+            "Select a different valid manager version.")
+    require(admin_identity(gw) == original and admin_version_ok(path, VERSION),
+            "Installed manager changed. Reopen it and try again.")
+    old = read_bytes(path)
+    with staged_binary(path, script) as staged:
+        require(admin_version_ok(staged, version), "Manager candidate version check failed.")
+        trial = cmd([str(staged), "--demo", "--check"], 35)
+        require(trial and trial.returncode == 0, "Manager candidate failed its isolated test.")
+        folder = gw.root / "managers"
+        mkdir_safe(folder)
+        sync_dir(gw.root)
+        backup = folder / (stamp() + "-xray-admin-" + VERSION + "-" + hashlib.sha256(old).hexdigest() + ".py")
+        write_private(backup, old)
+        sync_dir(folder)
+        require(previous_admin(gw, backup) == (VERSION, old), "Could not verify the manager backup.")
+        with staged_binary(path, old) as undo:
+            require(admin_identity(gw) == original, "Manager changed during update. Replacement cancelled.")
+            new_id = binary_id(staged)[:2]
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+            try:
+                os.replace(staged, path)
+                try:
+                    sync_dir(path.parent)
+                    require(admin_version_ok(path, version), "Installed manager check failed.")
+                except BaseException:
+                    try:
+                        require(binary_id(path)[:2] == new_id, "Manager was replaced externally.")
+                        os.replace(undo, path)
+                        sync_dir(path.parent)
+                        require(admin_version_ok(path, VERSION), "Recovery check failed.")
+                    except BaseException:
+                        raise Problem("Check the manager manually. Recovery copy: " + str(backup)) from None
+                    raise Problem("Installation failed. Restored Xray Admin " + VERSION + ".") from None
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    return backup
 
 
 # Profiles and optional local, single-fetch subscription ----------------------
@@ -1762,6 +1952,70 @@ class Screen:
         else:
             self.note = "QR expired. Listener closed. Use S for another transfer."
 
+    def admin_menu(self):
+        backups = admin_backups(self.g)
+        choice = self.page("Xray Admin updates", [
+            ("Installed     " + VERSION, 1), "Local copies  " + str(len(backups)), "",
+            ("C   Check for a newer stable Xray Admin release", 1),
+            ("R   Restore a local manager backup offline", 1), "",
+            "Only C contacts GitHub. Nothing is checked in the background.",
+            "Installing changes only the manager. Xray stays running.",
+            "Demo mode is offline. Checks and installs are disabled." if self.g.demo else
+            "To update Xray-core instead, go back and press U."],
+            " C Check   R Rollback   Esc Back", ("c", "r"))
+        if self.g.demo:
+            self.page("Xray Admin updates", [("Demo mode", 3), "No network access or installation."])
+            return
+        if choice == "c":
+            self.busy("Checking Xray Admin releases on GitHub...")
+            target, assets = admin_release()
+            lines = ["Installed  " + VERSION, "GitHub     " + target]
+            if vernum(target) <= vernum(VERSION):
+                self.page("Xray Admin updates", [("No newer stable release found.", 2), *lines,
+                          "", "No release files downloaded."])
+                return
+            admin_bundle(target, assets)
+            choice = self.page("Xray Admin updates", [("Update available", 1), *lines, "",
+                     ADMIN_RELEASES + "/tag/v" + target, "",
+                     "Review the release and get its public key SHA-256 from a trusted separate source.",
+                     "Press I to start verification and installation, or Enter to leave it for later."],
+                     " I Install   Enter Back   Esc Cancel", ("i", *ENTER))
+            if choice != "i":
+                return
+            original = admin_identity(self.g)
+            pin = self.prompt("Verify Xray Admin " + target, "Public key SHA-256 (64 hex digits)",
+                    desc=["Paste the trusted fingerprint of Xray-Admin-" + target + "-ML-DSA-87.pem.",
+                          "Use an independent copy. Never paste a private key or any Xray setting."],
+                    length=128)
+            if not pin:
+                raise Cancel()
+            self.busy("Downloading and verifying the signed manager...")
+            script = verified_admin(target, assets, pin)
+            source = "ML-DSA-87 signature verified using the trusted key."
+        else:
+            require(backups, "No manager backups saved yet.")
+            rows = []
+            for i, path in enumerate(backups, 1):
+                match = ADMIN_BACKUP.fullmatch(path.name)
+                rows.append("%3d   %s UTC    /    Xray Admin %s" % (i, match[1][:15], match[2]))
+            self.page("Manager backups", rows, " Enter Choose by number   Esc Back", ENTER)
+            value = self.prompt("Restore Xray Admin", "Backup number", length=6)
+            require(value.isdigit() and 1 <= int(value) <= len(backups), "Invalid backup selection.")
+            original = admin_identity(self.g)
+            target, script = previous_admin(self.g, backups[int(value)-1])
+            require(target != VERSION, "That manager version is already installed.")
+            source = "Local backup hash verified. Older releases may lack security fixes."
+        self.confirm("Replace Xray Admin", [
+            ("Xray Admin " + VERSION + "  ->  " + target, 1), source, "",
+            "Script SHA-256", hashlib.sha256(script).hexdigest(), "",
+            "Test the candidate and save a private copy of the current manager.",
+            "This session will close. Run xray-admin again to open the installed version.",
+            "Xray and its configuration stay in place."], True)
+        self.busy("Testing and backing up Xray Admin...")
+        backup = switch_admin(self.g, original, target, script)
+        return ("Installed Xray Admin " + target + ". Run xray-admin again to open it.\n"
+                "Previous manager saved at " + str(backup))
+
     def core_menu(self):
         installed = self.g.release
         backups = core_list(self.g)
@@ -1973,6 +2227,7 @@ class Screen:
             ("SERVICE", 1),
             "F reloads the config. T checks the file and service. B opens backup and recovery.",
             "U checks or installs Xray-core releases and restores local binary backups.",
+            "M opens Xray Admin updates. C checks GitHub on request. R restores a manager backup offline.",
             "Backups contain credentials. Restoring can undo revocations and other edits.",
             "Do not run edits from an SSH connection dependent on this proxy.",
             "Esc backs out. Q leaves the manager from the device list."])
@@ -2034,7 +2289,10 @@ class Screen:
         self.put(h-4, x+1, msg, 3 if not self.note else 2, False, n-2)
         self.put(h-3, x, " Enter QR  V View  A Add  N Rename  R Rotate  D Remove  P Setup".ljust(n)
                  if n >= 63 else " Enter QR V View A Add N Rename R Rotate D Remove P Setup".ljust(n), 7, True)
-        self.put(h-2, x, " U Core  B Backups  T Test  F Reload  E Clear  ? Help  Q Quit".ljust(n), 1, True)
+        keys = (" U Core  M Admin  B Backups  T Test  F Reload  E Clear  ? Help  Q Quit" if n >= 70 else
+                " U Core M Admin B Backups T Test F Reload E Clear ? Help Q Quit" if n >= 63 else
+                " U Core M Admin B Backup T Test F Load E Clear ? Help Q Quit")
+        self.put(h-2, x, keys.ljust(n), 1, True)
         self.w.refresh()
         return entries, pos, room
 
@@ -2079,6 +2337,10 @@ class Screen:
                         self.note = "Reloaded the configuration."
                 elif k == "u":
                     self.core_menu()
+                elif k == "m":
+                    message = self.admin_menu()
+                    if message:
+                        return message
                 elif entries and k == "v":
                     self.details(self.users[self.index])
                 elif k == "b":
@@ -2142,7 +2404,9 @@ def launch(gw, check):
         return
     require(sys.stdin.isatty() and sys.stdout.isatty(), "Use an interactive terminal, or use --check.")
     locale.setlocale(locale.LC_ALL, "")
-    cu.wrapper(lambda window: Screen(window, gw).run())
+    message = cu.wrapper(lambda window: Screen(window, gw).run())
+    if message:
+        print(message)
 
 
 def main():
@@ -2155,7 +2419,20 @@ def main():
     parser.add_argument("--check", action="store_true", help="check config and service without editing or restarting")
     parser.add_argument("--check-update", action="store_true",
                         help="compare installed Xray with GitHub's latest stable release without installing")
+    parser.add_argument("--check-admin-update", "--check-self-update", action="store_true",
+                        help="manually check Xray Admin releases on GitHub without installing")
     args = parser.parse_args()
+    if args.check_admin_update:
+        require(not (args.check or args.demo or args.check_update), "Use --check-admin-update on its own.")
+        print("Installed Xray Admin " + VERSION)
+        latest, _ = admin_release()
+        print("Latest stable Xray Admin " + latest)
+        if vernum(latest) > vernum(VERSION):
+            print("Update available. Use M then C to review and I to install.")
+            print(ADMIN_RELEASES + "/tag/v" + latest)
+        else:
+            print("No newer stable release found.")
+        return
     if args.check_update:
         require(not (args.check or args.demo), "Use --check-update on its own.")
         require(os.geteuid()==0, "Run as root on the gateway.")
