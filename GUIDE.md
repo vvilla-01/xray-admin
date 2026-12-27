@@ -1,4 +1,4 @@
-# Xray Admin 1.3.0
+# Xray Admin 1.4.0
 
 Xray Admin is a keyboard-driven Linux terminal app for a VLESS + REALITY gateway. Issue a separate credential for each device, scan a profile into v2rayNG, manage device-specific onion routes and update Xray-core or the manager from the same terminal. Both release checks are manual.
 
@@ -43,7 +43,7 @@ If the check succeeds and your configuration matches the supported layout, launc
 
 ## Upgrade the manager from an earlier version
 
-Install 1.3.0 once to get the **M** menu. You can upgrade directly from 1.0, 1.1 or 1.2. On later upgrades you can use the [manual updater](#manual-manager-updates).
+From 1.3.0, use the [manual updater](#manual-manager-updates) with **M → C → I**. If you have 1.2.0 or earlier, or prefer to install from the signed bundle, follow the shell procedure below.
 
 Close the running manager. Verify the signed archive as an ordinary user, then run the following in a root shell from the extracted directory. It verifies the staged copy and checks the configuration before replacing the manager. It keeps your profiles, backups and device records. The upgrade itself does not restart Xray.
 
@@ -56,7 +56,7 @@ Close the running manager. Verify the signed archive as an ordinary user, then r
   stage=$(mktemp -d ./.admin.XXXXXXXX)
   trap 'rm -f "$stage/xray-admin" && rmdir "$stage"' EXIT
   install -o root -g root -m 0755 "$src" "$stage/xray-admin"
-  echo "da5eb38e68cb449d9a5352f0e106fd4058863ea092c883e3880c8822a8657db4  $stage/xray-admin" | sha256sum -c -
+  echo "df063ac4fec3e8ea1488c38c8329b37aa24a80f34cbadce16d957f89a56e85fc  $stage/xray-admin" | sha256sum -c -
   "$stage/xray-admin" --check
   old=$(mktemp /root/xray-admin.previous.XXXXXXXX)
   cp -p ./xray-admin "$old"
@@ -71,13 +71,21 @@ Close the running manager. Verify the signed archive as an ordinary user, then r
 
 1. Press **B → B** to take an extra snapshot. Every configuration edit also saves a backup automatically.
 2. Press **P → A**. Enter the host or IP and external TCP port your phone uses. If a `dokodemo-in` listener forwards to `vless-in`, the manager suggests its listening port. Otherwise the suggested fallback is `8443`. Check port forwarding before accepting it. The REALITY target and the phone's gateway address can differ.
-3. Review the SNI, fingerprint, encryption and ML-DSA status. **Y** saves the shared client settings. Xray tests an equivalent client outbound with a disposable UUID. This checks the configuration syntax. Test the actual connection on your device.
+3. After the port, choose the REALITY fingerprint. Press **F** for Firefox, or use **↑ / ↓** and **Enter**. Review the SNI, fingerprint, encryption and ML-DSA status. **Y** saves the shared client settings. Xray tests an equivalent client outbound with a disposable UUID. This checks the configuration syntax. Test the actual connection on your device.
 4. Press **A**, enter a unique alias and choose **Enter** for a dedicated onion route or **S** for the existing shared route. Confirm with **Y**. When Xray restarts successfully the profile screen opens.
 5. In v2rayNG, select **+ → Scan QR code**. Use the [large profile instructions](#large-profiles) if necessary.
 
-Automatic setup uses the first configured REALITY server name and short ID, a Chrome fingerprint, the `/` spider path and the account flow. For supported custom VLESS encryption, it derives the matching client public values locally and selects `1rtt`. **P → I** accepts a working VLESS share link in a masked field, including one using `0rtt`. The manager discards the original device UUID and label. **P → M** accepts individual public client values. If OpenSSL cannot derive a value, an imported public key may receive only a format check.
+Automatic setup starts the picker on your saved fingerprint, or Chrome for a new profile. It uses the first configured REALITY server name and short ID, the `/` spider path and the account flow. For supported custom VLESS encryption, it derives the matching client public values locally and selects `1rtt`. **P → I** accepts a working VLESS share link in a masked field, including one using `0rtt`. The manager discards the original device UUID and label. **P → M** accepts individual public client values. If OpenSSL cannot derive a value, an imported public key may receive only a format check.
 
 Keep the server's private key, ML-DSA seed and VLESS decryption string on the server. If you expect ML-DSA verification and the imported template omits it, cancel the confirmation and check the working client profile.
+
+## Change the REALITY fingerprint
+
+Once a shared profile is saved, press **P → F** from the device list. Choose a fingerprint with the arrow keys and **Enter**, or press the shortcut shown next to a preset. **F** selects Firefox, **C** selects Chrome and **X** lets you type another name supported by your client. Press **Y** to confirm the change or **Esc** to cancel.
+
+For example, **P → F → F → Y** switches the shared profile to Firefox. Xray Admin validates the new client settings locally, then updates only `params.fp` in `/var/lib/xray-admin/profile.json`. This preserves an imported profile's encryption mode, ML-DSA verification, SNI, short ID, spider path, keys and endpoint. The server keeps running. Choosing the current value leaves the file untouched.
+
+The device list shows `fp=firefox` after the change. Press **V** to inspect the shared settings. Future QR codes, links and client JSON exports for all devices use the new value. Previously exported files and profiles already on phones keep their original values. Edit the fingerprint on the phone or import a fresh profile to update it.
 
 ## Device names and QR access
 
@@ -99,6 +107,8 @@ Select a device and press **N**. Enter a unique label, review how many routing r
 | **V → X → Y** | Export the client's Xray outbound JSON. For v2rayNG use the QR or full link |
 | **R**, **D** | Rotate the selected device's UUID or revoke access. Confirm with **Y**, then type `YES` |
 | **P**, **E** | Configure shared client parameters or delete all locally generated exports |
+| **P → F** | Change only the shared REALITY fingerprint of a saved profile |
+| **P → A** | Set the gateway address and port, choose a fingerprint and derive client keys |
 | **B** | Open backup and restore. **B** creates another snapshot and **Enter** restores a selected whole config |
 | **T**, **F** | Test the active config or reload the file after external edits |
 | **U** | Check releases, upgrade Xray-core or restore a saved core |

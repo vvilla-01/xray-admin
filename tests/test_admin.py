@@ -223,6 +223,141 @@ class DeviceTests(unittest.TestCase):
                 app.trusted_url(address)
 
 
+class FingerprintTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        self.cfg = app.demo_config()
+        ib, self.users, real = app.inspect_config(self.cfg)
+        real["serverNames"].append("alternate.example.org")
+        real["shortIds"].append("fedcba98")
+        real["mldsa65Seed"] = app.b64(secrets.token_bytes(32))
+        ib["settings"]["decryption"] = "mlkem768x25519plus.native.600s." + app.b64(secrets.token_bytes(64))
+        values = {k: app.b64(secrets.token_bytes(sizes[2])) for k, sizes in app.KEY_FORMATS.items()}
+        keys = mock.patch.object(app, "public_value", side_effect=lambda k, _: values[k])
+        keys.start()
+        self.addCleanup(keys.stop)
+        self.profile = app.client_profile(self.cfg, "gw.example.org", 8443, {
+            "sni": real["serverNames"][1], "sid": real["shortIds"][1], "spx": "/test?q=1",
+            "encryption": "mlkem768x25519plus.native.0rtt." + values["ML-KEM-768"]})
+        app.write_private(root / "config.json", app.packed(self.cfg))
+        self.g = app.Gateway(root / "config.json", root / "state", demo=True)
+        self.addCleanup(self.g.lock.close)
+        self.g.restart = mock.Mock(side_effect=AssertionError("unexpected service restart"))
+        self.g.save_profile(self.profile)
+        s = self.screen = object.__new__(app.Screen)
+        s.g, s.index, s.w = self.g, 0, mock.Mock()
+        s.refresh()
+        s.frame = mock.Mock(return_value=(17, 62, 1, 60))
+        s.resize_needed = mock.Mock(return_value=False)
+        s.put, s.prompt, s.busy, s.confirm = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+        s.key, s.page = mock.Mock(return_value="F"), mock.Mock(return_value="f")
+
+    def test_fingerprint_only_preserves_all_other_settings_and_devices(self):
+        s = self.screen
+        before = self.g.clientfile.read_bytes()
+        with mock.patch.object(app, "check_profile") as check, mock.patch.object(app, "github_bytes") as net:
+            s.configure()
+            check.assert_called_once_with(self.g, s.profile)
+            net.assert_not_called()
+        s.prompt.assert_not_called()
+        s.confirm.assert_called_once()
+        self.assertEqual(self.g.clientfile.read_bytes(), before.replace(b'"chrome"', b'"firefox"'))
+        self.assertEqual(self.g.file.read_bytes(), s.raw)
+        self.assertEqual(self.g.saved_profile(self.cfg), s.profile)
+        self.assertEqual(self.g.clientfile.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.g.backup_list(), [])
+        for u in self.users:
+            old = app.share_uri(self.cfg, u, self.profile)
+            new = app.share_uri(self.cfg, u, s.profile)
+            self.assertEqual(new, old.replace("&fp=chrome&", "&fp=firefox&"))
+            self.assertEqual(app.import_template(self.cfg, new), s.profile)
+            settings = app.device_client(self.cfg, u, s.profile)["outbounds"][0]
+            self.assertEqual(settings["streamSettings"]["realitySettings"]["fingerprint"], "firefox")
+
+    def test_legacy_binding_is_preserved(self):
+        ib, _, r = app.inspect_config(self.cfg)
+        legacy = hashlib.sha256(app.packed([r, ib["settings"]["decryption"]])).hexdigest()
+        self.g.save_profile(dict(self.profile, binding=legacy))
+        self.screen.refresh()
+        self.screen.configure()
+        self.assertEqual(app.strict_json(self.g.clientfile.read_bytes())["binding"], legacy)
+        self.assertEqual(self.g.saved_profile(self.cfg)["params"]["fp"], "firefox")
+
+    def test_automatic_picker_default_and_saved_value(self):
+        s = self.screen
+        self.g.clientfile.unlink()
+        s.refresh()
+        s.page.return_value = "a"
+        for key, expected in (("\r", "chrome"), ("f", "firefox"), ("\r", "firefox")):
+            s.prompt.side_effect = ["gw.example.org", "8443"]
+            s.key.return_value = key
+            s.configure()
+            self.assertEqual(self.g.saved_profile(self.cfg)["params"]["fp"], expected)
+            self.assertTrue(s.profile["params"]["pqv"])
+            self.assertIn("Fingerprint   " + expected, s.confirm.call_args.args[1])
+
+    def test_picker_navigation_shortcuts_and_custom_value(self):
+        s = self.screen
+        s.key.side_effect = [app.cu.KEY_RESIZE, app.cu.KEY_DOWN, "\r"]
+        self.assertEqual(s.pick_fingerprint(), "firefox")
+        s.key.side_effect = None
+        for shortcut, _, fp in app.FINGERPRINTS:
+            if fp:
+                s.key.return_value = shortcut.upper()
+                self.assertEqual(s.pick_fingerprint(), fp)
+        s.key.return_value = "x"
+        s.prompt.return_value = "hellofirefox_auto"
+        s.configure()
+        self.assertEqual(self.g.saved_profile(self.cfg)["params"]["fp"], "hellofirefox_auto")
+        for value in ("Unsafe", "hellogolang", "bad name", "a"*41):
+            s.prompt.return_value = value
+            with self.assertRaises(app.Problem):
+                s.configure()
+        self.assertEqual(self.g.saved_profile(self.cfg), s.profile)
+
+    def test_noop_cancel_and_validation_failure_leave_profile_untouched(self):
+        s = self.screen
+        before = self.g.clientfile.read_bytes()
+        s.key.return_value = "\r"
+        s.configure()
+        s.confirm.assert_not_called()
+        s.key.return_value = app.ESC
+        with self.assertRaises(app.Cancel):
+            s.configure()
+        s.key.return_value = "f"
+        s.confirm.side_effect = app.Cancel
+        with self.assertRaises(app.Cancel):
+            s.configure()
+        s.confirm.side_effect = None
+        with mock.patch.object(app, "check_profile", side_effect=app.Problem("rejected")):
+            with self.assertRaisesRegex(app.Problem, "rejected"):
+                s.configure()
+        self.assertEqual(self.g.clientfile.read_bytes(), before)
+        self.assertEqual(s.profile, self.profile)
+
+    def test_stale_profile_and_external_config_edits_are_preserved(self):
+        s = self.screen
+        other = dict(self.profile, port=9999)
+        self.g.save_profile(other)
+        with self.assertRaisesRegex(app.Problem, "settings changed"):
+            s.configure()
+        self.assertEqual(self.g.saved_profile(self.cfg), other)
+        self.g.save_profile(self.profile)
+        def concurrent_change(*_):
+            self.g.save_profile(other)
+        with mock.patch.object(app, "check_profile", side_effect=concurrent_change):
+            with self.assertRaisesRegex(app.Problem, "settings changed"):
+                s.configure()
+        self.assertEqual(self.g.saved_profile(self.cfg), other)
+        self.g.save_profile(self.profile)
+        self.g.file.write_bytes(s.raw + b"\n")
+        with self.assertRaisesRegex(app.Problem, "outside"):
+            s.configure()
+        self.assertEqual(self.g.saved_profile(self.cfg), self.profile)
+
+
 class AdminUpdateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

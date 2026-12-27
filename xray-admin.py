@@ -42,7 +42,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 DEFAULT = Path("/usr/local/etc/xray/config.json")
 STATE = Path("/var/lib/xray-admin")
 VISION = "xtls-rprx-vision"
@@ -50,6 +50,16 @@ ONION = r"regexp:\.onion$"
 PORT = 8443
 UNIT = "xray.service"
 LIMIT = 8 * 1024 * 1024
+DEFAULT_FP = "chrome"
+# Presets shared by Xray-core and v2rayNG, plus free entry for other supported names.
+FINGERPRINTS = (
+    ("c", "Chrome", "chrome"), ("f", "Firefox", "firefox"),
+    ("s", "Safari", "safari"), ("i", "iOS", "ios"),
+    ("a", "Android", "android"), ("e", "Edge", "edge"),
+    ("3", "360", "360"), ("t", "Tencent QQ", "qq"),
+    ("r", "Random", "random"), ("z", "Randomized", "randomized"),
+    ("x", "Custom...", None),
+)
 
 
 class Problem(Exception):
@@ -407,6 +417,12 @@ def profile_binding(ib, reality):
     return hashlib.sha256(packed(identity)).hexdigest()
 
 
+def checked_fingerprint(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,40}", value)
+            and value.lower() not in ("unsafe", "hellogolang"), "Invalid REALITY fingerprint.")
+    return value
+
+
 def client_profile(c, host, port, args=None, *, template=False, recheck=False):
     ib, _, r = inspect_config(c)
     q = dict(args or {})
@@ -426,10 +442,10 @@ def client_profile(c, host, port, args=None, *, template=False, recheck=False):
             "Client SNI must match a REALITY server name.")
     require(re.fullmatch(r"(?:[a-fA-F0-9]{2}){0,8}", sid) and sid.lower() in
             [s.lower() for s in ids], "Short ID does not match the selected server.")
-    fp, spx = q.get("fp") or "chrome", q.get("spx") or "/"
-    require(re.fullmatch(r"[A-Za-z0-9_-]{1,40}", fp) and fp not in ("unsafe", "hellogolang")
-            and spx.startswith("/") and len(spx) <= 2048 and spx.isprintable(),
-            "Invalid REALITY fingerprint or spider path.")
+    fp = checked_fingerprint(q.get("fp") or DEFAULT_FP)
+    spx = q.get("spx") or "/"
+    require(spx.startswith("/") and len(spx) <= 2048 and spx.isprintable(),
+            "Invalid REALITY spider path.")
     pbk = public_value("X25519", r["privateKey"])
     require(not recheck or pbk, "Cannot recheck the changed REALITY key locally.")
     supplied = q.get("pbk", "")
@@ -653,6 +669,25 @@ class Gateway:
         write_private(temp, packed(p))
         os.replace(temp, self.clientfile)
         sync_dir(self.root)
+
+    def update_fingerprint(self, raw, current, fp):
+        """Validate a single-field edit without rebuilding the saved template from defaults."""
+        checked_fingerprint(fp)
+        self.check_snapshot(raw)
+        changed = "Client settings changed. Press F on the device list to reload."
+        require(current and self.clientfile.exists(), changed)
+        original = read_bytes(self.clientfile)
+        require(self.saved_profile(strict_json(raw)) == current, changed)
+        candidate = copy.deepcopy(current)
+        candidate["params"]["fp"] = fp
+        check_profile(self, candidate)
+        self.check_snapshot(raw)
+        require(read_bytes(self.clientfile) == original, changed)
+        # Keep even a validated legacy binding unchanged in the saved file.
+        stored = strict_json(original)
+        stored["params"]["fp"] = fp
+        self.save_profile(stored)
+        return candidate
 
     def backup(self, raw):
         self.check_snapshot(raw)
@@ -1649,19 +1684,83 @@ class Screen:
         self.put(3, self.left+1, text, 1, True)
         self.w.refresh()
 
+    def pick_fingerprint(self):
+        current = self.profile["params"]["fp"] if self.profile else DEFAULT_FP
+        shortcuts = {key: i for i, (key, _, _) in enumerate(FINGERPRINTS)}
+        selected = next((i for i, (_, _, fp) in enumerate(FINGERPRINTS) if fp == current),
+                        shortcuts["x"])
+        while True:
+            if self.resize_needed():
+                if keyname(self.key()) in ("q", ESC):
+                    raise Cancel()
+                continue
+            h, _, x, n = self.frame("REALITY fingerprint")
+            label = "Saved" if self.profile else "Default"
+            self.put(1, x+1, label + "    " + current, 2, True)
+            for i, (shortcut, title, fp) in enumerate(FINGERPRINTS):
+                value = "fp=" + fp if fp else "Enter another name"
+                row = " %s   %-16s %s" % (shortcut.upper(), title, value)
+                self.put(3+i, x, row.ljust(n), 5 if i == selected else 0, i == selected)
+            self.put(h-2, x, " Up/Down  Move   Enter or shortcut  Select   Esc  Back".ljust(n), 7, True)
+            self.w.refresh()
+            k = keyname(self.key())
+            if k in (ESC, "q"):
+                raise Cancel()
+            if k in (cu.KEY_UP, "k", cu.KEY_DOWN, "j"):
+                step = -1 if k in (cu.KEY_UP, "k") else 1
+                selected = (selected + step) % len(FINGERPRINTS)
+                continue
+            if k in shortcuts:
+                selected = shortcuts[k]
+            elif k not in ENTER:
+                continue
+            choice = FINGERPRINTS[selected][2]
+            if choice is not None:
+                return choice
+            try:
+                value = self.prompt("REALITY fingerprint", "Custom fingerprint name", current,
+                                    ["Enter a name supported by both Xray and your client."])
+                return checked_fingerprint(value)
+            except Cancel:
+                continue
+
+    def edit_fingerprint(self):
+        require(self.profile, "Set up or import a shared client profile first with P.")
+        old = self.profile["params"]["fp"]
+        new = self.pick_fingerprint()
+        if new == old:
+            self.note = "Fingerprint unchanged."
+            return
+        self.confirm("Change fingerprint", [
+            ("Current    " + old, 3), ("New        " + new, 1), "",
+            "This changes the shared fingerprint for future QR codes, links and JSON exports.",
+            "Existing phone profiles and saved exports stay as they are.",
+            "All other client settings stay the same. Xray keeps running."])
+        self.busy("Testing the new fingerprint locally...")
+        self.profile = self.g.update_fingerprint(self.raw, self.profile, new)
+        self.note = "Saved fingerprint " + new + " for future exports."
+
     def configure(self):
         while True:
             info = []
+            keys = ("a", "i", "m")
+            footer = " A Automatic   I Import   M Manual   Esc Back"
             if self.profile:
-                info = [("Current  %s  /  port %s" % (self.profile["host"], self.profile["port"]), 2), ""]
+                info = [("Current  %s  /  port %s" % (self.profile["host"], self.profile["port"]), 2),
+                        ("F   Fingerprint    " + self.profile["params"]["fp"], 1),
+                        "Change just the shared REALITY fingerprint.", ""]
+                keys += ("f",)
+                footer = " F Fingerprint  A Automatic  I Import  M Manual  Esc Back"
             choice = self.page("Client setup", info + [
                 ("A   Automatic", 1),
-                "Enter the address and public port your devices use. Derive public keys locally with OpenSSL.",
+                "Set the address, port and fingerprint. Derive keys locally with OpenSSL.",
                 "", ("I   Import a working v2rayNG link", 1),
                 "Paste locally in a masked field. The old UUID and display name are discarded.",
                 "", ("M   Manual client values", 1),
                 "For custom encryption or older OpenSSL installations."],
-                "A  Automatic    I  Import link    M  Manual    Esc  Back", ("a","i","m"))
+                footer, keys)
+            if choice == "f":
+                return self.edit_fingerprint()
             if choice == "i":
                 link = self.prompt("Import client settings", "Paste a working vless:// share link",
                                    desc=["Only use this terminal on a trusted device.",
@@ -1678,12 +1777,15 @@ class Screen:
                 port = self.prompt("Client setup", "External TCP port", old.get("port", gateway_port(self.c)),
                                    ["The default comes from dokodemo-in. Override it for port forwarding."])
                 params = {}
-                if choice == "m":
+                if choice == "a":
+                    params["fp"] = self.pick_fingerprint()
+                else:
                     params["sni"] = self.prompt("Client setup", "REALITY SNI", self.real["serverNames"][0])
                     sid = self.prompt("Client setup", "Short ID  (blank uses the first)", hidden=True)
                     if sid:
                         params["sid"] = sid
-                    params["fp"] = self.prompt("Client setup", "Client fingerprint", "chrome")
+                    params["fp"] = self.prompt("Client setup", "Client fingerprint",
+                                               old.get("params", {}).get("fp", DEFAULT_FP))
                     params["spx"] = self.prompt("Client setup", "Spider path", "/")
                     for key, prompt, should in (
                         ("pbk", "REALITY public key or Password", True),
@@ -2221,6 +2323,7 @@ class Screen:
             "A change restarts Xray and briefly drops connections.", "",
             ("CLIENT IMPORT", 1),
             "P sets the gateway address and client settings used for all devices.",
+            "P then F edits only the saved fingerprint. P then A lets you pick one after the port.",
             "On a QR screen, P writes a PNG and L writes a full link in a private text file.",
             "S on the QR screen creates a one-use subscription QR for a phone with an SSH tunnel.",
             "E clears all local QR, JSON and link exports. Devices stay authorized.", "",
@@ -2246,8 +2349,8 @@ class Screen:
             addr = self.profile["host"]
             if ":" in addr:
                 addr = "["+addr+"]"
-            self.put(3, x+1, "Client   %s:%d   /   %s%s" % (
-                    addr, self.profile["port"], mode, extra), 1, False, n-2)
+            self.put(3, x+1, "Client  %s:%d  /  fp=%s  /  %s%s" % (
+                    addr, self.profile["port"], a["fp"], mode, extra), 1, False, n-2)
         else:
             self.put(3, x+1, "P  Set up the client address and keys for QR codes", 3, True)
         entries = [i for i, u in enumerate(self.users)
