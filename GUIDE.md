@@ -1,4 +1,4 @@
-# Xray Admin 1.1.0
+# Xray Admin 1.2.0
 
 Xray Admin is a keyboard-driven Linux terminal app for a VLESS + REALITY gateway. Issue a separate credential for each device, scan a profile into v2rayNG, manage device-specific onion routes and update Xray-core from the same terminal.
 
@@ -40,6 +40,29 @@ install -o root -g root -m 0755 xray-admin.py /usr/local/sbin/xray-admin &&
 
 If the check succeeds and your configuration matches the supported layout, launch `/usr/local/sbin/xray-admin`. The manager stores its state under `/var/lib/xray-admin/`. Installing over a prior version of the manager retains that directory. To remove only the manager, remove its executable and keep the data directory until you have reviewed the backups.
 
+## Upgrade the manager from 1.1.0
+
+Close the running manager. Verify the signed archive as an ordinary user, then run the following in a root shell from the extracted directory. It verifies the staged copy and checks the configuration before replacing the manager. It keeps your profiles, backups and device records. The upgrade itself does not restart Xray.
+
+```bash
+(
+  set -eu
+  umask 077
+  src="$PWD/xray-admin.py"
+  cd /usr/local/sbin
+  stage=$(mktemp -d ./.admin.XXXXXXXX)
+  trap 'rm -f "$stage/xray-admin" && rmdir "$stage"' EXIT
+  install -o root -g root -m 0755 "$src" "$stage/xray-admin"
+  echo "e95a8401308ffdb6890b6c2122581c1a58f844a1f2871c19b6d7c360e9dfc1a1  $stage/xray-admin" | sha256sum -c -
+  "$stage/xray-admin" --check
+  old=$(mktemp /root/xray-admin.previous.XXXXXXXX)
+  cp -p ./xray-admin "$old"
+  printf 'Previous manager saved at %s\n' "$old"
+  mv -fT "$stage/xray-admin" ./xray-admin
+  ./xray-admin --version
+)
+```
+
 ## First device
 
 1. Press **B → B** to take an extra snapshot. Every configuration edit also saves a backup automatically.
@@ -52,12 +75,19 @@ Automatic setup uses the first configured REALITY server name and short ID, a Ch
 
 Keep the server's private key, ML-DSA seed and VLESS decryption string on the server. If you expect ML-DSA verification and the imported template omits it, cancel the confirmation and check the working client profile.
 
+## Device names and QR access
+
+Select a device and press **N**. Enter a unique label, review how many routing rules will change, then press **Y**. The manager updates the VLESS email and exact routing user references. It tests the candidate configuration, keeps a backup and restarts the service. UUIDs, outbound tags and SOCKS credentials stay intact. Accounts on phones keep working and retain their old display name until edited locally or imported again. The manager refuses ambiguous shared identities and regular-expression user routes.
+
+**Enter** opens the selected device's import screen. If no valid endpoint is available, it explains the missing or incompatible setting. Press **P** to configure the shared endpoint or **F** to reload a profile saved separately. An existing valid profile is reused, including compatible profiles saved by v1.1.0. Run `xray-admin --check` to see the profile status. Reordering the server settings does not by itself require new credentials.
+
 ## Keyboard reference
 
 | Key | Action |
 | --- | --- |
 | **↑ / ↓**, **J / K**, **/** | Select or filter a device. **Esc** clears a filter or cancels an action |
 | **A** | Add a device with a fresh UUID |
+| **N** | Rename the device and its matching routing entries without rotating the UUID |
 | **Enter** | Open the profile. **P** saves a PNG when the QR fits, **L** saves the full link, **S** opens one-use transfer setup |
 | **V** | Inspect the selected device's flow, masked ID, onion route, SOCKS destination and shared parameters |
 | **V → J** | View selected server fields with secrets masked |

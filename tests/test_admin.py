@@ -55,6 +55,108 @@ class DeviceTests(unittest.TestCase):
         with self.assertRaises(app.Problem):
             app.strict_json('{"id":1,"id":2}')
 
+    def test_rename_preserves_credentials_routes_and_order(self):
+        c = self.cfg
+        u = app.inspect_config(c)[1][0]
+        old, new = u["email"], "work-laptop"
+        tag = app.route_label(c,u)
+        before = copy.deepcopy(u)
+        outbounds = copy.deepcopy(c["outbounds"])
+        rules = c["routing"]["rules"]
+        rules.extend([{"user":old+",other","outboundTag":"direct"},
+                      {"user":["other",old],"outboundTag":"direct"},
+                      {"user":[old+"2"],"outboundTag":"direct"}])
+        self.assertEqual(app.rename_device(c,0,new),3)
+        self.assertEqual(u,dict(before,email=new))
+        self.assertEqual(c["outbounds"],outbounds)
+        self.assertEqual(app.route_label(c,u),tag)
+        self.assertEqual(rules[-3]["user"],new+",other")
+        self.assertEqual(rules[-2]["user"],["other",new])
+        self.assertEqual(rules[-1]["user"],[old+"2"])
+        self.assertFalse(app.named_rules(c,old))
+
+    def test_shared_rename_and_revocation(self):
+        c = self.cfg
+        app.provision(c,"shared-1",False)
+        before = copy.deepcopy(c["routing"])
+        self.assertEqual(app.rename_device(c,-1,"shared-2"),0)
+        self.assertEqual(c["routing"],before)
+        app.rename_device(c,0,"renamed")
+        app.revoke(c,0)
+        self.assertFalse(app.named_rules(c,"renamed"))
+
+    def test_rename_fails_closed(self):
+        c = self.cfg
+        for label in ("PHONE","", "laptop","space here", "a"*64):
+            before = copy.deepcopy(c)
+            with self.assertRaises(app.Problem):
+                app.rename_device(c,0,label)
+            self.assertEqual(c,before)
+        c["routing"]["rules"].append({"user":["regexp:.*"],"outboundTag":"direct"})
+        before = copy.deepcopy(c)
+        with self.assertRaises(app.Problem):
+            app.rename_device(c,0,"valid")
+        self.assertEqual(c,before)
+        c["routing"]["rules"].pop()
+        c["inbounds"].append({"tag":"another","settings":{"clients":[{"email":"laptop"}]}})
+        with self.assertRaises(app.Problem):
+            app.rename_device(c,0,"valid")
+
+    def gateway(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = Path(d.name)
+        app.write_private(path / "config.json",app.packed(self.cfg))
+        g = app.Gateway(path/"config.json",path/"state",demo=True)
+        self.addCleanup(g.lock.close)
+        return g
+
+    def test_enter_without_profile_does_not_launch_wizard(self):
+        g = self.gateway()
+        screen = object.__new__(app.Screen)
+        screen.g = g
+        screen.raw,screen.c = g.load()
+        screen.configure = mock.Mock()
+        screen.page = mock.Mock(side_effect=app.Cancel)
+        with self.assertRaises(app.Cancel):
+            screen.show_qr(app.inspect_config(screen.c)[1][0])
+        screen.configure.assert_not_called()
+        self.assertIn("No gateway address",g.profile_issue)
+        self.assertEqual(screen.page.call_args[0][0],"Device import")
+        self.assertFalse(g.clientfile.exists())
+
+    def test_reopen_legacy_profile_after_reordering_and_rename(self):
+        g = self.gateway()
+        ib, users, reality = app.inspect_config(self.cfg)
+        with mock.patch.object(app,"public_value",return_value=app.b64(b"p"*32)):
+            p = app.client_profile(self.cfg,"gateway.example.org",8443)
+            legacy = hashlib.sha256(app.packed([reality,ib["settings"]["decryption"]])).hexdigest()
+            g.save_profile(dict(p,binding=legacy))
+            before = g.clientfile.read_bytes()
+            self.assertEqual(g.saved_profile(self.cfg),p)
+            original = app.share_uri(self.cfg,users[0],p)
+            ib["streamSettings"]["realitySettings"] = dict(reversed(list(reality.items())))
+            app.rename_device(self.cfg,0,"new-label")
+            saved = g.saved_profile(self.cfg)
+            self.assertEqual(saved,p)
+            self.assertEqual(app.share_uri(self.cfg,users[0],saved),
+                             original.rsplit("#",1)[0]+"#new-label")
+            self.assertEqual(g.clientfile.read_bytes(),before)
+        with mock.patch.object(app,"public_value",return_value=app.b64(b"x"*32)):
+            self.assertIsNone(g.saved_profile(self.cfg))
+            self.assertIn("mismatch",g.profile_issue)
+
+    def test_stale_or_corrupt_profile_does_not_hide_cause(self):
+        g = self.gateway()
+        with mock.patch.object(app,"public_value",return_value=app.b64(b"p"*32)):
+            g.save_profile(app.client_profile(self.cfg,"gateway.example.org",8443))
+            app.inspect_config(self.cfg)[2]["shortIds"] = ["00"]
+            self.assertIsNone(g.saved_profile(self.cfg))
+            self.assertIn("Short ID",g.profile_issue)
+        g.clientfile.write_bytes(b"{")
+        self.assertIsNone(g.saved_profile(self.cfg))
+        self.assertIn("JSON",g.profile_issue)
+
     def test_large_profile_preserves_client_values(self):
         ib, users, real = app.inspect_config(self.cfg)
         real["mldsa65Seed"] = app.b64(secrets.token_bytes(32))

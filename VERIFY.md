@@ -1,35 +1,32 @@
-# Verify Xray Admin 1.1.0
+# Verify Xray Admin 1.2.0
 
-From your downloads directory, check the archive against the published [release checksum](releases/SHA256SUMS) before extracting it. These commands assume Linux with GNU coreutils.
+This release uses ML-DSA-87 with a new release-specific key. The private key was used only to sign this version. It is separate from any Xray server key. Verification requires OpenSSL 3.5 or newer with ML-DSA-87 support, Bash and GNU coreutils. Verify as an ordinary user. The demo and verification scripts do not need root.
 
-```bash
-curl --fail --location --proto '=https' --proto-redir '=https' \
-  https://raw.githubusercontent.com/vvilla-01/xray-admin/main/releases/SHA256SUMS \
-  -o xray-admin-1.1.0.sha256 &&
-sha256sum -c xray-admin-1.1.0.sha256
-```
+## Before extracting
 
-You should see `xray-admin-1.1.0.tar.gz: OK`. If verification fails, stop and discard the file. Once it passes, unpack it and check the executable.
+Obtain the signed archive, the matching `.mldsa87` signature and the public `.pem` key from the same release. Compare the public key's SHA-256 with a trusted copy received separately. An attacker who could replace both the key and signature could also replace instructions from the same source.
 
 ```bash
-tar -xzf xray-admin-1.1.0.tar.gz &&
-cd xray-admin-1.1.0 &&
-sha256sum -c SHA256SUMS
+echo '8ad100c0184ce14276ef09ed64291b86d1e74d27b3bc17ac1c51befe4e2570a7  Xray-Admin-1.2.0-ML-DSA-87.pem' | sha256sum --check - &&
+openssl pkeyutl -verify -rawin -pubin -inkey Xray-Admin-1.2.0-ML-DSA-87.pem \
+  -in xray-admin-1.2.0-signed.tar.gz -sigfile xray-admin-1.2.0-signed.tar.gz.mldsa87
 ```
 
-The SHA-256 of `xray-admin.py` for this version is
-
-```text
-967bcbd92c5df57ef3db347b1b2ac1d6bc7e74c249c2e80a895d40bfbf871728
-```
-
-These checks detect changes to the downloaded files. Checksums from the same repository do not provide independent proof of authorship. The archive has no developer signature.
-
-Run the demo as an ordinary user before considering installation.
+Continue only if both commands succeed. Extract the archive into a fresh directory as an ordinary user.
 
 ```bash
-python3 -I xray-admin.py --demo
+tar -xzf xray-admin-1.2.0-signed.tar.gz && cd xray-admin-1.2.0
 ```
 
-See the [compatibility checklist and setup guide](GUIDE.md) before using the manager with a live gateway.
+## Verify the extracted files
 
+Check the following SHA-256 against the verifier hash supplied independently for this release before running the script.
+
+```bash
+echo 'ca7dd7bb0f455ad6740f1dce6ef74c0da8e0300a5a8c438541295e87bd150b27  verify.sh' | sha256sum --check - &&
+/usr/bin/bash -p ./verify.sh
+```
+
+The verifier checks the public key, verifies the signed manifest and validates the listed files. Wait for **VERIFIED**. Stop if any check fails. The package contains a detached signature for the manifest as well as a separate signature on the downloadable archive.
+
+Run `python3 -I xray-admin.py --demo` before reviewing the [installation and upgrade guide](GUIDE.md). To check the executable alone, run `sha256sum -c SHA256SUMS` in the bundle. This last check alone does not authenticate the release.

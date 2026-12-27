@@ -6,7 +6,7 @@
     <img alt="Xray Admin for Linux. A terminal preview in light and dark colors shows four fictional VLESS devices and their individual onion routes." src=".github/preview-light.webp" width="780">
   </picture>
   <br><br>
-  <a href="https://github.com/vvilla-01/xray-admin/raw/refs/heads/main/releases/xray-admin-1.1.0.tar.gz"><img alt="Download Xray Admin 1.1.0 for Linux" src=".github/download.png" width="146"></a>
+  <a href="https://github.com/vvilla-01/xray-admin/raw/refs/heads/main/releases/v1.2.0/xray-admin-1.2.0-signed.tar.gz"><img alt="Download signed Xray Admin 1.2.0 for Linux" src=".github/download.png" width="146"></a>
   <a href="VERIFY.md"><picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/verify-dark.png">
     <img alt="Verify the download with SHA-256" src=".github/verify-light.png" width="102">

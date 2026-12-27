@@ -40,7 +40,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DEFAULT = Path("/usr/local/etc/xray/config.json")
 STATE = Path("/var/lib/xray-admin")
 VISION = "xtls-rprx-vision"
@@ -167,11 +167,20 @@ def onion_template(c):
     return rule, ob
 
 
+def rule_users(rule):
+    """Xray StringList accepts an array or a comma-separated string."""
+    field = rule.get("user", [])
+    if isinstance(field, str):
+        return field.split(",")
+    require(isinstance(field, list) and all(isinstance(v, str) for v in field),
+            "Unsupported routing user selector. Review it manually.")
+    return field
+
+
 def named_rules(c, email):
     if not email:
         return []
-    return [r for r in c["routing"]["rules"] if email in
-            ([r["user"]] if isinstance(r.get("user"), str) else r.get("user", []))]
+    return [r for r in c["routing"]["rules"] if email in rule_users(r)]
 
 
 def route_label(c, user):
@@ -187,18 +196,49 @@ def route_label(c, user):
         return "unmapped"
 
 
-def provision(c, label, dedicated=True):
+def available_label(c, label, current=None):
     label = label.strip()
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@+-]{0,62}", label),
             "Use a unique label of 1-63 letters, digits, dots, underscores, +, @ or hyphens.")
-    ib, users, _ = inspect_config(c)
-    names = [u.get("email", "") for inbound in c["inbounds"]
-             for key in ("users", "clients") for u in (inbound.get("settings", {}).get(key) or [])
-             if isinstance(u, dict)]
+    old = current.get("email") if current else None
+    names = [str(u.get("email", "")).casefold() for inbound in c["inbounds"]
+             for key in ("users", "clients", "accounts")
+             for u in (inbound.get("settings", {}).get(key) or [])
+             if isinstance(u, dict) and u is not current]
+    require(not old or old.casefold() not in names,
+            "Another inbound shares this routing identity. Review the accounts manually.")
     for r in c["routing"]["rules"]:
-        names.extend([r["user"]] if isinstance(r.get("user"), str) else r.get("user", []))
-    require(not any(label.casefold() == str(x).casefold() for x in names),
+        for name in rule_users(r):
+            if current is not None:
+                require(not name.startswith("regexp:"),
+                        "A user routing expression could change the route. Review it before renaming.")
+                if old and name == old:
+                    continue
+            names.append(name.casefold())
+    require(label.casefold() not in names,
             "That label already belongs to a device or routing rule.")
+    return label
+
+
+def rename_device(c, index, label):
+    """Update only the VLESS identity label and its exact routing references."""
+    u = inspect_config(c)[1][index]
+    require(not u.get("reverse"), "Review reverse services manually before renaming.")
+    old = u.get("email")
+    label = available_label(c, label, current=u)
+    require(label != old, "That is already the device label.")
+    rules = named_rules(c,old)
+    for rule in rules:
+        changed = [label if name == old else name for name in rule_users(rule)]
+        rule["user"] = ",".join(changed) if isinstance(rule["user"], str) else changed
+    u["email"] = label
+    inspect_config(c)
+    return len(rules)
+
+
+def provision(c, label, dedicated=True):
+    ib, users, _ = inspect_config(c)
+    label = available_label(c,label)
     fallback, base = onion_template(c)
     flows = {user_flow(c, u) for u in users}
     require(len(flows) <= 1 and flows <= {"", VISION}, "Mixed or unsupported VLESS flows.")
@@ -296,7 +336,7 @@ def public_value(kind, value):
     return b64(p.stdout[-n:])
 
 
-def client_encryption(raw, suggested=""):
+def client_encryption(raw, suggested="", require_derivation=False):
     """Use only the public client form. Never reuse a server key in a share URI."""
     if raw == "none":
         require(suggested in ("", "none"), "Client encryption conflicts with this server.")
@@ -323,6 +363,8 @@ def client_encryption(raw, suggested=""):
         require(size in (32, 64), "Unsupported VLESS key size.")
         kind = "X25519" if size == 32 else "ML-KEM-768"
         computed = public_value(kind, s)
+        require(not require_derivation or computed,
+                "Cannot recheck changed VLESS keys locally. Verify the client settings.")
         if supplied:
             require(len(unb64(supplied)) == KEY_FORMATS[kind][2] and supplied not in priv
                     and (computed is None or computed == supplied),
@@ -355,7 +397,15 @@ def hostname(name):
         return v
 
 
-def client_profile(c, host, port, args=None, *, template=False):
+def profile_binding(ib, reality):
+    # SNI and short ID are checked independently. Order and unrelated settings
+    # such as server logging should not invalidate a working client.
+    identity = [reality["privateKey"], reality.get("mldsa65Seed") or "",
+                ib["settings"]["decryption"]]
+    return hashlib.sha256(packed(identity)).hexdigest()
+
+
+def client_profile(c, host, port, args=None, *, template=False, recheck=False):
     ib, _, r = inspect_config(c)
     q = dict(args or {})
     require(re.fullmatch(r"[0-9]{1,5}", str(port)) and 1 <= int(port) <= 65535,
@@ -379,25 +429,29 @@ def client_profile(c, host, port, args=None, *, template=False):
             and spx.startswith("/") and len(spx) <= 2048 and spx.isprintable(),
             "Invalid REALITY fingerprint or spider path.")
     pbk = public_value("X25519", r["privateKey"])
+    require(not recheck or pbk, "Cannot recheck the changed REALITY key locally.")
     supplied = q.get("pbk", "")
     require(not (supplied and pbk and supplied != pbk), "REALITY public key mismatch.")
     public = pbk or supplied
     require(public and len(unb64(public)) == 32 and public != r["privateKey"],
             "Provide the client's public REALITY key or install OpenSSL.")
-    enc = client_encryption(ib["settings"]["decryption"], q.get("encryption", ""))
+    enc = client_encryption(ib["settings"]["decryption"], q.get("encryption", ""), recheck)
     params = {"type": "tcp", "security": "reality", "encryption": enc, "pbk": public,
               "fp": fp, "sni": sni, "sid": sid, "spx": spx}
     verify = q.get("pqv", "")
     seed = r.get("mldsa65Seed")
+    require(not (recheck and seed and not verify),
+            "Saved profile lacks ML-DSA verification. Check the changed server settings.")
     if seed and (not template or verify):
         auto = public_value("ML-DSA-65", seed)
+        require(not recheck or auto, "Cannot recheck changed ML-DSA keys locally.")
         require(verify or auto, "OpenSSL 3.5+ is needed for ML-DSA. Import a working link or supply Verify.")
         require(not (verify and auto and verify != auto), "ML-DSA Verify mismatch.")
         params["pqv"] = auto or verify
         require(len(unb64(params["pqv"])) == 1952, "Invalid ML-DSA-65 verification key.")
     elif verify:
         raise Problem("This server is missing the corresponding ML-DSA seed.")
-    binding = hashlib.sha256(packed([r, ib["settings"]["decryption"]])).hexdigest()
+    binding = profile_binding(ib,r)
     result = {"host": hostname(host), "port": int(port), "params": params, "binding": binding}
     visible = url.unquote(json.dumps(result))
     keys = [r["privateKey"], seed] + [v for v in ib["settings"]["decryption"].split(".")[3:] if len(v) >= 20]
@@ -427,8 +481,7 @@ def share_uri(c, user, profile):
     ib, users, r = inspect_config(c)
     require(user in users, "Device no longer exists.")
     require(not user.get("reverse"), "Reverse users are not supported for QR export.")
-    require(profile and profile["binding"] ==
-            hashlib.sha256(packed([r, ib["settings"]["decryption"]])).hexdigest(),
+    require(profile and profile["binding"] == profile_binding(ib,r),
             "Server settings changed. Configure the client profile again with P.")
     params = dict(profile["params"])
     flow = user_flow(c, user)
@@ -567,20 +620,31 @@ class Gateway:
                 "The config changed outside this session. Refresh and try again.")
 
     def saved_profile(self, c):
+        self.profile_issue = ""
         if not self.clientfile.exists():
+            self.profile_issue = "No gateway address is saved. The public endpoint cannot be inferred from the server."
             return None
-        p = strict_json(read_bytes(self.clientfile))
+        raw = read_bytes(self.clientfile)
         ib, _, reality = inspect_config(c)
-        if not isinstance(p, dict) or p.get("binding") != hashlib.sha256(
-                packed([reality, ib["settings"]["decryption"]])).hexdigest():
-            return None
-        require(isinstance(p.get("params"), dict) and isinstance(p.get("host"), str)
-                and type(p.get("port")) is int, "Invalid local client settings.")
         try:
-            verified = client_profile(c, p["host"], p["port"], p["params"], template=True)
-            return verified if verified == p else None
-        except (Problem, ValueError, TypeError, AttributeError):
-            return None
+            p = strict_json(raw)
+            require(isinstance(p, dict) and isinstance(p.get("params"), dict)
+                    and isinstance(p.get("host"), str) and type(p.get("port")) is int
+                    and isinstance(p.get("binding"), str) and re.fullmatch("[0-9a-f]{64}",p["binding"]),
+                    "Saved client settings are incomplete.")
+            # Accept the legacy binding without writing files during --check.
+            legacy = hashlib.sha256(packed([reality, ib["settings"]["decryption"]])).hexdigest()
+            changed = p["binding"] not in (profile_binding(ib,reality), legacy)
+            verified = client_profile(c, p["host"], p["port"], p["params"],
+                                      template=True, recheck=changed)
+            require(verified == dict(p, binding=verified["binding"]),
+                    "The saved client parameters no longer match the gateway.")
+            return verified
+        except Problem as exc:
+            self.profile_issue = str(exc)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            self.profile_issue = "The saved client profile is malformed."
+        return None
 
     def save_profile(self, p):
         temp = self.root / ("profile." + stamp())
@@ -1504,6 +1568,27 @@ class Screen:
         self.note = "Added " + label + ". Enter opens its QR code."
         self.show_qr(self.users[self.index])
 
+    def rename(self, idx):
+        self.g.check_snapshot(self.raw)
+        old = self.users[idx].get("email") or "device #%d" % (idx+1)
+        name = self.prompt("Rename device", "New device label", desc=[
+            "Current label: " + clean(old),
+            "This updates the VLESS email and matching routing rules together."], length=63)
+        if not name:
+            raise Cancel()
+        new = copy.deepcopy(self.c)
+        count = rename_device(new, idx, name)
+        self.confirm("Rename device", [
+            ("Rename " + clean(old) + " to " + name + "?",1),
+            "Matching rules to update: %d" % count,
+            "UUID, outbound tags and SOCKS credentials stay the same.",
+            "Existing profiles keep working with their current display name.",
+            "", "The change will be tested and backed up before Xray restarts."])
+        self.mutate(new)
+        self.search = ""
+        self.index = idx
+        self.note = "Renamed to " + name + ". Existing profiles still work."
+
     def remove_or_rotate(self, idx, remove):
         new = copy.deepcopy(self.c)
         user = inspect_config(new)[1][idx]
@@ -1586,8 +1671,7 @@ class Screen:
             if key in ENTER:
                 self.show_qr(user)
                 return
-            if not self.profile:
-                self.configure()
+            self.require_profile(user)
             client = device_client(self.c,user,self.profile)
             if key=="c":
                 self.confirm("Private client configuration", [
@@ -1756,9 +1840,28 @@ class Screen:
                   "Binary backup",str(recovery),"","Config snapshot",str(config),
                   "Use U then R to roll back the binary."])
 
-    def show_qr(self, user):
-        if not self.profile:
+    def require_profile(self, user):
+        """Never jump from a device action into the setup wizard without consent."""
+        self.g.check_snapshot(self.raw)
+        self.profile = self.g.saved_profile(self.c)
+        if self.profile:
+            return
+        name = clean(user.get("email") or "Selected device")
+        choice = self.page("Device import", [
+            (name,1), "", ("Client profile unavailable",3), self.g.profile_issue, "",
+            "A complete QR or link needs the endpoint used by your phone.",
+            "Press P to set up the shared client profile, or Esc to go back.",
+            "Configuring the client profile does not restart Xray."],
+            " P Client setup    F Reload profile    Esc Back", ("p","f"))
+        if choice=="p":
             self.configure()
+        else:
+            self.g.check_snapshot(self.raw)
+            self.profile = self.g.saved_profile(self.c)
+            require(self.profile, self.g.profile_issue)
+
+    def show_qr(self, user):
+        self.require_profile(user)
         self.g.check_snapshot(self.raw)
         uri = share_uri(self.c, user, self.profile)
         self.busy("Encoding the complete profile locally...")
@@ -1857,6 +1960,7 @@ class Screen:
             "Up / Down or J / K to move. Home / End jump to the first or last device.",
             "/ filters the list by label. Esc clears the filter.",
             "A adds a device. Enter opens the selected device's QR and export options.",
+            "N renames the selected device and its literal user routes, keeping its UUID.",
             "V shows one account. J there shows masked server fields and C reveals its client JSON for 60 seconds.",
             "X in the device view saves a private client JSON outbound.",
             "R replaces a UUID. D removes a device. Each requires confirmation.",
@@ -1928,7 +2032,8 @@ class Screen:
         msg = self.note or ("Sandbox only. Changes are discarded on exit." if self.g.demo
                            else "A service restart briefly disconnects clients.")
         self.put(h-4, x+1, msg, 3 if not self.note else 2, False, n-2)
-        self.put(h-3, x, " Enter QR   V View   A Add   R Rotate   D Remove   P Setup".ljust(n), 7, True)
+        self.put(h-3, x, " Enter QR  V View  A Add  N Rename  R Rotate  D Remove  P Setup".ljust(n)
+                 if n >= 63 else " Enter QR V View A Add N Rename R Rotate D Remove P Setup".ljust(n), 7, True)
         self.put(h-2, x, " U Core  B Backups  T Test  F Reload  E Clear  ? Help  Q Quit".ljust(n), 1, True)
         self.w.refresh()
         return entries, pos, room
@@ -1986,6 +2091,8 @@ class Screen:
                     self.add()
                 elif entries and k in ENTER:
                     self.show_qr(self.users[self.index])
+                elif entries and k == "n":
+                    self.rename(self.index)
                 elif entries and k in ("r","d"):
                     self.remove_or_rotate(self.index, k=="d")
             except Cancel:
@@ -2014,7 +2121,7 @@ def launch(gw, check):
             print("Dedicated onion routing: available")
         except Problem:
             print("Dedicated onion routing: unrecognized layout")
-        print("Client profile: " + ("configured" if profile else "press P to configure"))
+        print("Client profile: " + ("configured" if profile else clean(gw.profile_issue)+" Press P to configure."))
         print("Custom VLESS: " + ("yes" if ib["settings"]["decryption"] != "none" else "no") +
               " | ML-DSA seed: " + ("present" if reality.get("mldsa65Seed") else "absent"))
         if not profile:

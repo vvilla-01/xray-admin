@@ -1,0 +1,66 @@
+name: Publish Xray Admin 1.2.0
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - releases/v1.2.0/xray-admin-1.2.0-signed.tar.gz
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xray-admin-v1.2.0
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'vvilla-01/xray-admin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the signed bundle against the reviewed files
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd releases/v1.2.0
+          echo 'f4f05945c3e2a0bb93cc8803e5ced0e2117c3e67985a54f215484f3e596515e8  SHA256SUMS' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          tar -xzf xray-admin-1.2.0-signed.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/xray-admin-1.2.0"
+          sha256sum --check --strict MANIFEST.sha256
+          for f in xray-admin.py tests/test_admin.py SHA256SUMS LICENSE GUIDE.md VERIFY.md THIRD_PARTY.md; do
+            cmp "$f" "$GITHUB_WORKSPACE/$f"
+          done
+          python3 -B -m unittest discover -s tests -v
+          python3 -I xray-admin.py --demo --check
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create the release and upload the signed archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        working-directory: releases/v1.2.0
+        run: |
+          set -euo pipefail
+          echo 'f4f05945c3e2a0bb93cc8803e5ced0e2117c3e67985a54f215484f3e596515e8  SHA256SUMS' | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          gh release create v1.2.0 --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title 'Xray Admin 1.2.0' \
+            --notes-file RELEASE.md --latest \
+            xray-admin-1.2.0-signed.tar.gz \
+            xray-admin-1.2.0-signed.tar.gz.mldsa87 \
+            Xray-Admin-1.2.0-ML-DSA-87.pem SHA256SUMS
+

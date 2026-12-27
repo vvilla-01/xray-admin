@@ -11,3 +11,4 @@ cores/
 *.env
 *.pem
 *.key
+!releases/v1.2.0/Xray-Admin-1.2.0-ML-DSA-87.pem
