@@ -26,7 +26,11 @@ Permission errors include the affected path, file mode and numeric owner and gro
 
 ## Installing a release
 
-Compare the SHA-256 in the install block against a trusted copy before using it. The block checks the downloaded installer before passing it to Bash. The installer pins the release's ML-DSA-87 public key, verifies the signed archive and checks the script hash. The release-specific key is independent of all server credentials. Instructions and files obtained from the same compromised source could both be replaced. The [manual verification procedure](VERIFY.md) supports a separately obtained key fingerprint.
+The quick install command checks the SHA-256 of [install.sh](install.sh) before executing it. Keep a trusted copy of the command. A change to the bootstrap script requires a new checksum. Ordinary manager releases use the same command.
+
+The installer reads `SHA256SUMS` from GitHub's latest release once, then requests the public key, detached signature and archive for that exact version. For 1.6.0 the bootstrap pins the checksum file directly. For later versions the release checksum file must match the copy committed at `releases/v<version>/SHA256SUMS` on this repository's `main` branch. This allows the signing key to change with each release. It also means future updates trust the GitHub repository. Anyone able to replace both the repository checksums and release assets could supply a different signing key. For independent verification, use the [manual procedure](VERIFY.md) with a separately obtained public key fingerprint.
+
+The installer checks all three file hashes and verifies the ML-DSA-87 signature over the archive before asking for sudo. The privileged step checks the archive copy again before extracting the manager. An error stops the installation. The installer does not run the release's copy of `install.sh` or fall back to an unsigned download.
 
 Use `--install` only with an already authenticated script. This command performs local compatibility checks and installation. It cannot authenticate the file that is already executing. If an existing executable has an unexpected owner, contents or access rights, verify the original source before making any changes.
 

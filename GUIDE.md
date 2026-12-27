@@ -31,9 +31,9 @@ Keep a separate console or administration session available. Changes to devices,
 
 ## Install
 
-For a new installation or an upgrade, close the manager and use the [copy-paste installer](https://github.com/vvilla-01/xray-admin/tree/v1.6.0#quick-install) in Bash. It needs curl, GNU coreutils, tar, Python 3.9+ with curses, system CA certificates and OpenSSL 3.5+ with ML-DSA-87. Run as root or with sudo. It does not install packages or provision Xray.
+Close the manager and paste the [one-line installer](https://github.com/vvilla-01/xray-admin#quick-install) into Bash. This installs the latest stable release on an existing gateway. It needs curl, GNU coreutils, tar, grep, Python 3.9+ with curses, system CA certificates and OpenSSL 3.5+ with ML-DSA-87. Run as root or use sudo when prompted. It does not install packages or provision Xray.
 
-The command checks the installer's SHA-256 before running it. The installer checks the pinned public key and verifies the archive signature before extracting the manager. Compare the installer hash with a trusted independent copy. See [verification](VERIFY.md) for a manual alternative.
+The command checks the bootstrap script's SHA-256 before running it. The script checks the release files and verifies the ML-DSA-87 signature before requesting elevated privileges. Read [how release keys are trusted](SECURITY.md#installing-a-release). To install a specific version, follow the [manual verification instructions](VERIFY.md) for that version instead.
 
 The installer checks the live config, saved profile when present and service status before installing. It tests the candidate in demo mode. A recognized older manager is backed up under `/var/lib/xray-admin/managers/` and can be restored with **M → R**. Repeating the command with the same executable leaves it in place. The installer refuses a downgrade, an unknown file or a different copy of the same version. It does not restart Xray or change your config or profile.
 
@@ -56,7 +56,7 @@ chmod g-w -- /usr/local/etc/xray
 xray-admin --check
 ```
 
-This changes that directory to `0755` and preserves the group and mode of `config.json`. For an interrupted first installation, repeat the install block after review. For a link, a wrong owner or an access denial, inspect the reported path and its provenance first. Avoid recursive changes.
+This changes that directory to `0755` and preserves the group and mode of `config.json`. For an interrupted first installation, repeat the install command after review. For a link, a wrong owner or an access denial, inspect the reported path and its provenance first. Avoid recursive changes.
 
 ## Upgrade the manager from an earlier version
 

@@ -1,9 +1,9 @@
 <p align="center">
   <picture>
-    <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/preview-mobile-dark.webp">
-    <source media="(max-width: 600px)" srcset=".github/preview-mobile-light.webp">
-    <source media="(prefers-color-scheme: dark)" srcset=".github/preview-dark.webp">
-    <img alt="Xray Admin for Linux. A terminal preview in light and dark colors shows four fictional VLESS devices and their individual onion routes." src=".github/preview-light.webp" width="780">
+    <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/preview-443-mobile-dark.webp">
+    <source media="(max-width: 600px)" srcset=".github/preview-443-mobile-light.webp">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/preview-443-dark.webp">
+    <img alt="Xray Admin for Linux. The demo shows gateway.example.org:443 and four sample devices with individual onion routes." src=".github/preview-443-light.webp" width="780">
   </picture>
   <br><br>
   <a href="https://github.com/vvilla-01/xray-admin/releases/download/v1.6.0/xray-admin-1.6.0-signed.tar.gz"><img alt="Download signed Xray Admin 1.6.0 for Linux" src=".github/download.png" width="146"></a>
@@ -19,17 +19,12 @@
 
 ## Quick install
 
-Close Xray Admin and paste this block into **Bash** on your [existing Xray gateway](GUIDE.md#check-compatibility-before-installing). Run as root or with sudo. Requires curl, GNU coreutils, tar, Python 3.9+ with curses and OpenSSL 3.5+ with ML-DSA-87.
+Close Xray Admin and paste this line into **Bash** on your [Xray gateway](GUIDE.md#check-compatibility-before-installing). It installs the latest stable release. Run as root or use sudo when prompted.
 
 ```bash
-(
-  setup=$(curl -qfsSL --proto '=https' --max-filesize 32768 https://github.com/vvilla-01/xray-admin/releases/download/v1.6.0/install.sh) || exit 1
-  hash=$(sha256sum <<<"$setup") || exit 1
-  [[ ${hash%% *} == a7557f30b8a91716a8b9f99ea06cb985f06201b87f8f554ffdc616ad812cc902 ]] || { echo 'Installer verification failed' >&2; exit 1; }
-  if (( EUID )); then sudo /usr/bin/bash -p -s <<<"$setup"; else /usr/bin/bash -p -s <<<"$setup"; fi
-)
+(s=$(curl -qfsS --max-filesize 16384 https://raw.githubusercontent.com/vvilla-01/xray-admin/main/install.sh) && sha256sum -c <(echo '848d29e7a471a04dc4a10c66c079b9f4a3394f998d9e2b026954ec7a3789e742  -') <<<"$s" && bash -p <<<"$s")
 ```
 
-Run **`sudo /usr/local/sbin/xray-admin`** to open the device list. Already root? Run **`xray-admin`**.
+Open with **`xray-admin`** as root or **`sudo /usr/local/sbin/xray-admin`**.
 
-The block checks the [installer](releases/v1.6.0/install.sh) before running it. The installer verifies the signed bundle, checks your gateway and backs up an older manager before upgrading. It leaves Xray running. [Verify manually](VERIFY.md) · [Recovery](GUIDE.md#manual-manager-updates)
+Requires curl, GNU coreutils, tar, grep, Python 3.9+ with curses and OpenSSL 3.5+ with ML-DSA-87. The [installer](install.sh) verifies the release signature, backs up older versions and leaves Xray running. [How verification works](SECURITY.md#installing-a-release) · [Manual verification](VERIFY.md) · [Rollback](GUIDE.md#manual-manager-updates)
