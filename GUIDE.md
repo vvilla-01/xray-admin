@@ -1,0 +1,117 @@
+# Xray Admin 1.1.0
+
+Xray Admin is a keyboard-driven Linux terminal app for a VLESS + REALITY gateway. Issue a separate credential for each device, scan a profile into v2rayNG, manage device-specific onion routes and update Xray-core from the same terminal.
+
+## Try the demo
+
+Download the archive from the project page and [verify it](VERIFY.md). From the extracted directory, run
+
+```bash
+python3 -I xray-admin.py --demo
+```
+
+The demo uses temporary data and synthetic devices. You can add a device, inspect its settings, export a QR, rotate its UUID and restore a snapshot. **Q** exits and deletes the demo files. No root access, live proxy, download or transfer listener is needed. Automatic key setup needs a compatible local OpenSSL.
+
+## Check compatibility before installing
+
+This release targets a specific gateway layout. It does not provision a new server.
+
+| Component | Expected setup |
+| --- | --- |
+| Host | Linux with systemd, Python 3.9+ with curses, a UTF-8 color terminal and system CA certificates |
+| Configuration | One regular, unlinked file at `/usr/local/etc/xray/config.json` containing strict JSON without comments |
+| Service | `xray.service` and a working Xray-core executable in the system path. Designed for the 26.12.22 configuration format |
+| Inbound | One `vless-in` inbound using RAW/TCP and REALITY, with a `users` or `clients` list |
+| Device routing | A shared `.onion` fallback rule using the flat SOCKS outbound `onion` with just `address` and `port` in its settings. Adding devices depends on this layout |
+| Core updater | Linux amd64, root-owned `/usr/local/bin/xray`, and a running service whose main process executes that file |
+| Public key setup | `/usr/bin/openssl`. ML-KEM and ML-DSA derivation generally need OpenSSL 3.5+ with the relevant algorithms enabled |
+
+Keep a separate console or administration session available. Changes to devices, config restores and core installations restart Xray and interrupt active connections. Opening the app, viewing profiles, configuring shared client parameters and running checks do not restart the service.
+
+## Install
+
+Review the script before running it as root. On Debian-based hosts the usual prerequisites are `python3`, `openssl` and `ca-certificates`. After extracting the verified archive, open a root shell in its directory and run
+
+```bash
+sha256sum -c SHA256SUMS &&
+install -o root -g root -m 0755 xray-admin.py /usr/local/sbin/xray-admin &&
+/usr/local/sbin/xray-admin --check
+```
+
+If the check succeeds and your configuration matches the supported layout, launch `/usr/local/sbin/xray-admin`. The manager stores its state under `/var/lib/xray-admin/`. Installing over a prior version of the manager retains that directory. To remove only the manager, remove its executable and keep the data directory until you have reviewed the backups.
+
+## First device
+
+1. Press **B → B** to take an extra snapshot. Every configuration edit also saves a backup automatically.
+2. Press **P → A**. Enter the host or IP and external TCP port your phone uses. If a `dokodemo-in` listener forwards to `vless-in`, the manager suggests its listening port. Otherwise the suggested fallback is `8443`. Check port forwarding before accepting it. The REALITY target and the phone's gateway address can differ.
+3. Review the SNI, fingerprint, encryption and ML-DSA status. **Y** saves the shared client settings. Xray tests an equivalent client outbound with a disposable UUID. This checks the configuration syntax. Test the actual connection on your device.
+4. Press **A**, enter a unique alias and choose **Enter** for a dedicated onion route or **S** for the existing shared route. Confirm with **Y**. When Xray restarts successfully the profile screen opens.
+5. In v2rayNG, select **+ → Scan QR code**. Use the [large profile instructions](#large-profiles) if necessary.
+
+Automatic setup uses the first configured REALITY server name and short ID, a Chrome fingerprint, the `/` spider path and the account flow. For supported custom VLESS encryption, it derives the matching client public values locally and selects `1rtt`. **P → I** accepts a working VLESS share link in a masked field, including one using `0rtt`. The manager discards the original device UUID and label. **P → M** accepts individual public client values. If OpenSSL cannot derive a value, an imported public key may receive only a format check.
+
+Keep the server's private key, ML-DSA seed and VLESS decryption string on the server. If you expect ML-DSA verification and the imported template omits it, cancel the confirmation and check the working client profile.
+
+## Keyboard reference
+
+| Key | Action |
+| --- | --- |
+| **↑ / ↓**, **J / K**, **/** | Select or filter a device. **Esc** clears a filter or cancels an action |
+| **A** | Add a device with a fresh UUID |
+| **Enter** | Open the profile. **P** saves a PNG when the QR fits, **L** saves the full link, **S** opens one-use transfer setup |
+| **V** | Inspect the selected device's flow, masked ID, onion route, SOCKS destination and shared parameters |
+| **V → J** | View selected server fields with secrets masked |
+| **V → C → Y** | Reveal the effective client outbound and UUID for 60 seconds. Use the arrows or page keys to scroll |
+| **V → X → Y** | Export the client's Xray outbound JSON. For v2rayNG use the QR or full link |
+| **R**, **D** | Rotate the selected device's UUID or revoke access. Confirm with **Y**, then type `YES` |
+| **P**, **E** | Configure shared client parameters or delete all locally generated exports |
+| **B** | Open backup and restore. **B** creates another snapshot and **Enter** restores a selected whole config |
+| **T**, **F** | Test the active config or reload the file after external edits |
+| **U** | Check releases, upgrade Xray-core or restore a saved core |
+| **?**, **Q** | Help or exit |
+
+The device view shows the server record and generated client settings. It cannot see overrides saved on the phone. A dedicated onion route uses distinct SOCKS credentials and a rule ahead of the shared fallback. Stream isolation depends on the receiving Tor SocksPort configuration. Removing a device prunes a recognized exclusive route and retains a referenced outbound. Ambiguous routing requires manual review.
+
+## Large profiles
+
+The QR encoder accepts at most 2,953 bytes. A profile with custom VLESS encryption and ML-DSA-65 Verify can exceed this limit. The manager keeps both configured fields. Near the limit it may omit a display label or the default TCP and spider path parameters from the direct QR. The link file keeps those fields.
+
+**Local file.** Select a device and press **Enter → L**. Transfer the private text file to the phone and import it as a local file in v2rayNG, or copy its entire line and import from the clipboard. Clear the clipboard and delete transfer copies. **E** clears local exports on the gateway.
+
+**One-use subscription QR.** This option uses an SSH tunnel. It does not require opening a public port. Use it only on trusted devices. Importing a subscription can trigger refreshes of other subscriptions in v2rayNG.
+
+1. Stop the importing phone's v2rayNG proxy for the transfer. Confirm that the phone can reach your SSH service. In an SSH client on the **phone**, substitute your usual account and SSH host in the command below. Verify the host key and keep the session open.
+2. On the gateway, select the intended device and press **Enter → S → Y**. Scan the QR directly with v2rayNG within two minutes. A preview service or browser could consume the one-use link.
+3. Verify that the correct profile and both expected security fields arrived, then close the SSH forward with **Ctrl+C**. The app reports when it sends the profile. Only the client can confirm that the import and connection succeeded.
+
+```bash
+ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18761:127.0.0.1:18761 admin@gateway.example.org
+```
+
+The QR holds a random URL on the phone's loopback interface. SSH carries the request to the gateway's loopback listener. It closes after one successful fetch, cancellation or 120 seconds. Start another transfer for a fresh link. To retain a standalone profile, copy the imported profile's share link in v2rayNG, select the default group and import it from the clipboard. Test the standalone copy before deleting the temporary subscription. Removing a subscription may also remove its profiles.
+
+For a phone that already trusts a workstation for USB debugging, run the same SSH command on that workstation instead. With one phone connected, run `adb reverse tcp:18761 tcp:18761` in another workstation terminal. Scan the QR and finish with `adb reverse --remove tcp:18761`, then close SSH.
+
+## Updates and recovery
+
+- `xray-admin --check-update` compares the installed core with the latest stable GitHub release.
+- **U → L** checks the latest stable release. **U → T** selects a specific newer published stable version. Installation requires confirmation. Review the [release notes](https://github.com/XTLS/Xray-core/releases) first.
+- **U → R** restores a locally saved binary offline if it passes the current config test. **B** restores a whole config separately. A config restore can revoke recent changes or reactivate previous credentials.
+
+The built-in updater fetches the official XTLS Linux amd64 archive over HTTPS and checks SHA-256 against the published `.dgst` file and GitHub asset digest when available. It validates the executable, version and current config, saves backups, replaces the executable atomically, restarts the unit and checks the running process. It attempts automatic rollback on failure. These checks use the same release source and do not independently authenticate the publisher. The updater leaves geodata, unit files and configuration in place. It never schedules checks.
+
+If a jail runs a wrapper or a different executable, the updater stops before replacing the binary. If recovery fails, inspect `systemctl status xray.service --no-pager` locally from the VM console. Keep the recovery path printed by the manager.
+
+| Private state under `/var/lib/xray-admin/` | Contents |
+| --- | --- |
+| `profile.json` | Shared client settings tied to the server parameters |
+| `backups/` | Whole configuration backups with server secrets and old credentials |
+| `cores/` | Local executable backups used for rollback |
+| `exports/` | Explicitly exported PNG, link and JSON files |
+
+Backups persist until you remove them. Protect screenshots, exported links, QR codes, clipboard contents and diagnostic output as credentials. Never attach a real config or share link to a public issue.
+
+## Development
+
+Run `python3 -m unittest discover -s tests -v` for the included offline checks. They use synthetic fixtures and temporary files. They do not contact GitHub, modify a running service or require a real gateway.
+

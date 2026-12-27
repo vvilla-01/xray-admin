@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+config*.json
+*.bak
+*.bin
+profile.json
+backups/
+exports/
+cores/
+*.env
+*.pem
+*.key
