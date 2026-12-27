@@ -7,12 +7,14 @@ import base64
 import copy
 import curses as cu
 import datetime
+import errno
 import fcntl
 import gzip
 import hashlib
 import ipaddress
 import json
 import locale
+import math
 import os
 from pathlib import Path
 import re
@@ -42,7 +44,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 DEFAULT = Path("/usr/local/etc/xray/config.json")
 STATE = Path("/var/lib/xray-admin")
 VISION = "xtls-rprx-vision"
@@ -50,6 +52,8 @@ ONION = r"regexp:\.onion$"
 PORT = 8443
 UNIT = "xray.service"
 LIMIT = 8 * 1024 * 1024
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+REVEAL_SECONDS = 60
 DEFAULT_FP = "chrome"
 # Presets shared by Xray-core and v2rayNG, plus free entry for other supported names.
 FINGERPRINTS = (
@@ -80,8 +84,14 @@ def strict_json(data):
         out = dict(pairs)
         require(len(out) == len(pairs), "Duplicate JSON key. Resolve it before editing.")
         return out
+    def finite(value):
+        number = float(value)
+        require(math.isfinite(number), "Non-finite numbers are not supported.")
+        return number
     try:
-        return json.loads(data, object_pairs_hook=obj, parse_constant=lambda _: int("invalid"))
+        if isinstance(data, (bytes, bytearray)):
+            data = data.decode("utf-8")
+        return json.loads(data, object_pairs_hook=obj, parse_float=finite, parse_constant=finite)
     except (ValueError, UnicodeError, RecursionError):
         raise Problem("Expected strict UTF-8 JSON without comments. No edit made.") from None
 
@@ -430,7 +440,8 @@ def client_profile(c, host, port, args=None, *, template=False, recheck=False):
             "The client port must be between 1 and 65535.")
     require(q.get("security", "reality") == "reality" and q.get("type", "tcp") in ("tcp", "raw")
             and q.get("headerType", "none") in ("none", ""), "Only RAW/TCP REALITY is supported.")
-    require(not any(q.get(f) in ("1", "true") for f in ("allowInsecure", "insecure", "allow_insecure")),
+    require(all(str(value).lower() in ("", "0", "false") for field, value in q.items()
+                if field.lower() in ("allowinsecure", "insecure", "allow_insecure")),
             "Refusing an insecure profile.")
     require(not any(q.get(f) for f in ("fm", "ech", "pcs", "vcn", "alpn", "host", "path")),
             "Extra client transport options detected. Review this custom profile manually.")
@@ -535,11 +546,15 @@ def qr_payload(uri):
 # Storage and service control ---------------------------------------------------
 
 def write_private(path, data):
-    with path.open("xb") as f:
-        os.fchmod(f.fileno(), 0o600)
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
+    fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def sync_dir(path):
@@ -554,11 +569,62 @@ def stamp():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
 
 
-def read_bytes(path):
+def trusted_parents(path):
+    require(path.is_absolute(), "Expected an absolute system path.")
+    for parent in path.parents:
+        st = parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+                "System directories must be owned by root and protected against group and public writes.")
+
+
+def trusted_command(name):
+    command = shutil.which(name, path=SAFE_PATH)
+    require(command, "Missing required system program " + name + ".")
+    path = Path(command)
+    trusted_parents(path)
     st = path.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= LIMIT,
-            "Expected one regular file up to 8 MiB, without symlinks or hardlinks.")
-    return path.read_bytes()
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o6022,
+            "Expected a trusted root-owned executable for " + name + ".")
+    return str(path)
+
+
+def check_file(st, *, private=False, limit=LIMIT):
+    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= limit,
+            "Expected one regular file within size limits, without symlinks or hardlinks.")
+    require(st.st_uid == os.geteuid() and not st.st_mode & (0o7177 if private else 0o6022),
+            "Private state files must be owned by the administrator with mode 0600." if private else
+            "Expected an administrator-owned file without group or public write access.")
+
+
+def read_bytes(path, *, private=False, limit=LIMIT):
+    # Check the file we actually opened. Never follow a link or block on a pipe.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise Problem("Refusing a symlink in place of a regular file.") from None
+        raise
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        check_file(st, private=private, limit=limit)
+        data = f.read(st.st_size + 1)
+        end = os.fstat(fd)
+        require(len(data) == st.st_size == end.st_size and st.st_ctime_ns == end.st_ctime_ns
+                and os.path.samestat(st, path.lstat()), "File changed while reading. Reload and retry.")
+        return data
+
+
+def instance_lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        check_file(os.fstat(fd), private=True)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return os.fdopen(fd, "r+b")
+    except BaseException as exc:
+        os.close(fd)
+        if isinstance(exc, BlockingIOError):
+            raise Problem("Another administrator is running.") from None
+        raise
 
 
 def mkdir_safe(d):
@@ -571,7 +637,8 @@ def mkdir_safe(d):
 def cmd(args, seconds=15):
     try:
         return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, timeout=seconds, check=False)
+                              stderr=subprocess.STDOUT, timeout=seconds, check=False, cwd="/",
+                              env={"PATH": SAFE_PATH, "LC_ALL": "C", "SYSTEMD_PAGER": "cat"})
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -579,21 +646,24 @@ def cmd(args, seconds=15):
 class Gateway:
     def __init__(self, file, root, demo=False):
         self.file, self.root, self.demo = Path(file), Path(root), demo
-        self.bin = shutil.which("xray")
-        self.systemctl = shutil.which("systemctl")
+        self.bin = self.systemctl = None
+        if not demo:
+            require(os.geteuid() == 0, "Run the live manager as root.")
+            trusted_parents(self.file)
+            trusted_parents(self.root)
+            self.bin = trusted_command("xray")
+            self.systemctl = trusted_command("systemctl")
         self.backups = self.root / "backups"
         self.exports = self.root / "exports"
         self.clientfile = self.root / "profile.json"
         for d in (self.root, self.backups, self.exports):
             mkdir_safe(d)
-        self.lock = (self.root / "instance.lock").open("ab")
+        self.lock = instance_lock(self.root / "instance.lock")
         try:
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Problem("Another administrator is running.") from None
-        if not demo:
-            require(self.bin and self.systemctl, "Xray and systemctl must be installed on the gateway.")
-        self.release = self.version()
+            self.release = self.version()
+        except BaseException:
+            self.lock.close()
+            raise
 
     def version(self):
         if self.demo:
@@ -642,7 +712,7 @@ class Gateway:
         if not self.clientfile.exists():
             self.profile_issue = "No gateway address is saved. The public endpoint cannot be inferred from the server."
             return None
-        raw = read_bytes(self.clientfile)
+        raw = read_bytes(self.clientfile, private=True)
         ib, _, reality = inspect_config(c)
         try:
             p = strict_json(raw)
@@ -665,10 +735,25 @@ class Gateway:
         return None
 
     def save_profile(self, p):
+        mkdir_safe(self.root)
         temp = self.root / ("profile." + stamp())
         write_private(temp, packed(p))
-        os.replace(temp, self.clientfile)
-        sync_dir(self.root)
+        try:
+            os.replace(temp, self.clientfile)
+            sync_dir(self.root)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def profile_snapshot(self):
+        mkdir_safe(self.root)
+        try:
+            return read_bytes(self.clientfile, private=True)
+        except FileNotFoundError:
+            return None
+
+    def check_client(self, raw, snapshot):
+        self.check_snapshot(raw)
+        require(self.profile_snapshot() == snapshot, "Client settings changed. Press F to reload.")
 
     def update_fingerprint(self, raw, current, fp):
         """Validate a single-field edit without rebuilding the saved template from defaults."""
@@ -676,13 +761,13 @@ class Gateway:
         self.check_snapshot(raw)
         changed = "Client settings changed. Press F on the device list to reload."
         require(current and self.clientfile.exists(), changed)
-        original = read_bytes(self.clientfile)
+        original = read_bytes(self.clientfile, private=True)
         require(self.saved_profile(strict_json(raw)) == current, changed)
         candidate = copy.deepcopy(current)
         candidate["params"]["fp"] = fp
         check_profile(self, candidate)
         self.check_snapshot(raw)
-        require(read_bytes(self.clientfile) == original, changed)
+        require(read_bytes(self.clientfile, private=True) == original, changed)
         # Keep even a validated legacy binding unchanged in the saved file.
         stored = strict_json(original)
         stored["params"]["fp"] = fp
@@ -691,12 +776,14 @@ class Gateway:
 
     def backup(self, raw):
         self.check_snapshot(raw)
+        mkdir_safe(self.backups)
         path = self.backups / (stamp() + ".bak")
         write_private(path, raw)
         sync_dir(self.backups)
         return path
 
     def backup_list(self):
+        mkdir_safe(self.backups)
         return sorted((p for p in self.backups.glob("*.bak") if
                       re.fullmatch(r"\d{8}-\d{6}-[0-9a-f]{6}\.bak", p.name)), reverse=True)
 
@@ -710,11 +797,18 @@ class Gateway:
         os.utime(path, None)
         require(stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(st.st_mode),
                 "Could not preserve original permissions.")
+        for attr in os.listxattr(self.file):
+            if attr.startswith(("security.", "system.posix_acl_")):
+                require(os.getxattr(path, attr) == os.getxattr(self.file, attr),
+                        "Could not preserve config security attributes.")
+        with path.open("rb") as f:
+            os.fsync(f.fileno())
 
     def commit(self, before, after):
         require(len(after) <= LIMIT, "Updated configuration exceeds the 8 MiB file limit.")
         inspect_config(strict_json(after))
         self.check_snapshot(before)
+        original_id = binary_id(self.file)
         require(before != after, "This configuration is already installed.")
         require(self.active(), "Xray is inactive. Check the service before editing.")
         with tempfile.TemporaryDirectory(prefix=".xray-admin-", dir=self.file.parent) as td:
@@ -730,10 +824,12 @@ class Gateway:
                                             {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
             try:
                 self.check_snapshot(before)
+                require(binary_id(self.file) == original_id, "Config metadata changed. Reload and try again.")
                 os.replace(candidate, self.file)
                 try:
                     sync_dir(self.file.parent)
                     require(self.restart(), "Restart failed.")
+                    self.check_snapshot(after)
                 except BaseException:
                     try:
                         self.check_snapshot(after)
@@ -750,8 +846,11 @@ class Gateway:
         return bak
 
     def export(self, suffix, blob):
+        require(suffix in (".png", ".txt", ".json"), "Unexpected private export type.")
+        mkdir_safe(self.exports)
         path = self.exports / ("device-" + stamp() + suffix)
         write_private(path, blob)
+        sync_dir(self.exports)
         return path
 
 
@@ -833,6 +932,8 @@ def vernum(s):
 
 def trusted_url(address):
     try:
+        require(isinstance(address, str) and address.isascii() and not re.search(r"[\x00-\x20\x7f\\]", address),
+                "Invalid GitHub URL.")
         u = url.urlsplit(address)
         require(u.scheme=="https" and u.hostname in GH_HOSTS and u.port in (None,443)
                 and u.username is None and u.password is None and not u.fragment,
@@ -844,12 +945,19 @@ def trusted_url(address):
 class ReleaseRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         trusted_url(newurl)
+        old, new = url.urlsplit(req.full_url), url.urlsplit(newurl)
+        if old.hostname == "api.github.com":
+            require(new.hostname == old.hostname and new.path == old.path,
+                    "Unexpected GitHub release metadata redirect.")
+        elif new.hostname in ("api.github.com", "github.com"):
+            require(new.hostname == old.hostname and new.path == old.path,
+                    "Unexpected GitHub release asset redirect.")
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 
 
 def github_bytes(address, limit, progress=None):
     trusted_url(address)
-    req = urllib.request.Request(address, headers={"User-Agent":"xray-admin/"+VERSION,
+    req = urllib.request.Request(address, headers={"User-Agent":"xray-admin",
                                                  "Accept-Encoding":"identity"})
     client = urllib.request.build_opener(ReleaseRedirect(),
                     urllib.request.HTTPSHandler(context=ssl.create_default_context()))
@@ -955,14 +1063,9 @@ def binary_version(path):
     return version
 
 
-def binary_data(path):
-    st = path.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1 and
-            not st.st_mode & 0o6022 and 0 < st.st_size <= MAX_BIN,
-            "Expected a single root-owned regular Xray binary without writable group or other access.")
-    with path.open("rb") as f:
-        data = f.read(MAX_BIN+1)
-    require(len(data)==st.st_size,"Xray file changed while reading.")
+def binary_data(path, *, private=False):
+    require(os.geteuid() == 0, "Core replacement requires root.")
+    data = read_bytes(path, private=private, limit=MAX_BIN)
     verify_elf(data)
     return data
 
@@ -987,10 +1090,8 @@ def current_core(gw, raw):
             "This installer supports the Linux amd64 gateway only.")
     path = Path(gw.bin)
     require(path==CORE_PATH, "Expected /usr/local/bin/xray. Other installations need manual review.")
-    for parent in path.parents:
-        st = parent.lstat()
-        require(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode & 0o022,
-                "The Xray binary directory must be trusted and owned by root.")
+    trusted_parents(path)
+    check_file(path.lstat(), limit=MAX_BIN)
     gw.check_snapshot(raw)
     require(gw.active() and process_matches(gw,path),
             "Cannot verify that the active xray.service runs this binary. Check MainPID and the jail.")
@@ -1011,7 +1112,7 @@ def previous_core(gw, path):
     match = BACKUP_NAME.fullmatch(path.name)
     require(path.parent==gw.root/"cores" and match, "Unexpected backup name.")
     mkdir_safe(path.parent)
-    data = binary_data(path)
+    data = binary_data(path, private=True)
     require(hashlib.sha256(data).hexdigest()==match[3], "Core backup hash mismatch.")
     return match[2],data
 
@@ -1220,7 +1321,7 @@ def previous_admin(gw, path):
     mkdir_safe(path.parent)
     st = path.lstat()
     require(st.st_uid == os.geteuid() and not st.st_mode & 0o077, "Unsafe manager backup permissions.")
-    data = read_bytes(path)
+    data = read_bytes(path, private=True)
     require(hashlib.sha256(data).hexdigest() == match[3], "Manager backup hash mismatch.")
     return match[2], data
 
@@ -1228,10 +1329,7 @@ def previous_admin(gw, path):
 def admin_identity(gw):
     require(not gw.demo and os.geteuid() == 0 and Path(__file__).absolute() == ADMIN_PATH,
             "Run the installed /usr/local/sbin/xray-admin as root to replace it.")
-    for parent in ADMIN_PATH.parents:
-        st = parent.lstat()
-        require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
-                "Manager directories must be trusted and owned by root.")
+    trusted_parents(ADMIN_PATH)
     st = ADMIN_PATH.lstat()
     require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == 0
             and not st.st_mode & 0o6022 and st.st_mode & 0o100 and 0 < st.st_size <= MAX_SCRIPT,
@@ -1420,7 +1518,7 @@ class LocalTransfer:
     def valid(self, raw):
         # Deliberately minimal HTTP. No redirects, logs, proxy requests or file paths.
         head, sep, tail = raw.partition(b"\r\n\r\n")
-        if not sep or tail or len(raw) > 8192:
+        if not sep or tail or len(raw) > 8192 or len(head.split(b"\r\n", 65)) > 65:
             return False
         first, *headers = head.split(b"\r\n")
         request = first.split(b" ")
@@ -1431,8 +1529,14 @@ class LocalTransfer:
         host = []
         for line in headers:
             key, sep, val = line.partition(b":")
-            key = key.strip().lower()
-            if not sep or key in (b"origin",b"referer",b"transfer-encoding",b"content-length"):
+            if not sep or not re.fullmatch(rb"[A-Za-z0-9!#$%&'*+.^_|~-]+", key):
+                return False
+            key = key.lower()
+            if any(v < 32 and v != 9 or v == 127 for v in val):
+                return False
+            if key in (b"origin", b"referer", b"transfer-encoding", b"content-length",
+                       b"upgrade", b"expect", b"proxy-authorization", b"forwarded") or key.startswith(
+                       (b"sec-fetch-", b"x-forwarded-")):
                 return False
             if key == b"host":
                 host.append(val.strip())
@@ -1463,6 +1567,7 @@ class LocalTransfer:
                     return False
             except OSError:
                 return False
+            # Recheck both the account and shared client settings before sending any bytes.
             validate()
             if time.monotonic() >= self.deadline:
                 return False
@@ -1470,7 +1575,8 @@ class LocalTransfer:
             self.listener.close()
             response = (b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
                         b"Cache-Control: no-store, private\r\nConnection: close\r\n"
-                        b"X-Content-Type-Options: nosniff\r\nContent-Length: " +
+                        b"X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n"
+                        b"Content-Security-Policy: default-src 'none'\r\nContent-Length: " +
                         str(len(self.payload)).encode() + b"\r\n\r\n" + self.payload)
             try:
                 conn.settimeout(1)
@@ -1478,6 +1584,84 @@ class LocalTransfer:
             except OSError:
                 raise Problem("Transfer interrupted. Generate a fresh one-use QR and try again.") from None
             return True
+
+
+# The default viewer displays only recognized fields. Unknown keys can themselves
+# be credentials (for example, dictionary keys in a custom extension).
+VIEW_BRANCHES = frozenset("""
+    log dns routing rules balancers inbounds outbounds settings streamSettings
+    sockopt realitySettings tlsSettings sniffing users clients servers accounts
+    firewall finalRules policy system mux proxySettings transport stats api
+    observatory reverse bridges portals fallback fallbacks limits
+""".split())
+VIEW_FIELDS = frozenset("""
+    tag protocol inboundTag outboundTag balancerTag network method security type
+    flow action domainStrategy domainMatcher targetStrategy queryStrategy
+    loglevel logLevel redirectStrategy fingerprint strategy mode destOverride
+    delay level port rewritePort sourcePort localPort timeout maxTimeDiff xver
+    handshake connIdle uplinkOnly downlinkOnly bufferSize tcpKeepAliveInterval
+    tcpKeepAliveIdle tcpUserTimeout mark concurrency udpConcurrency rCode
+    enabled show accessLog dnsLog disableCache disableFallback metadataOnly
+    routeOnly allowTransparent tcpFastOpen tcpNoDelay tcpMptcp tcpKeepAlive
+    udp domainSocket abstractOnly allowInsecure
+""".split())
+VIEW_PRIVATE = frozenset("""
+    id uuid user email username password pass token secret authorization headers
+    privateKey publicKey mldsa65Seed mldsa65Verify shortId shortIds encryption
+    decryption key keys certificates certificate keyFile certificateFile seeds
+    address listen ip source domain domains serverNames serverName sni dest
+    target sendThrough rewriteAddress hosts path spiderX access error
+""".split())
+
+
+def masked_config(config):
+    """Show useful structure, routing tags and flags. Hide all other values by default."""
+    hidden = "[hidden]"
+    def scalar(value):
+        if type(value) in (int, bool) or value is None:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:,+-]{1,80}", value):
+            return value
+        return hidden
+
+    def section(value):
+        if isinstance(value, list):
+            return [section(item) for item in value]
+        if not isinstance(value, dict):
+            return hidden
+        result = {}
+        for i, (key, item) in enumerate(value.items(), 1):
+            if key in VIEW_BRANCHES:
+                result[key] = section(item)
+            elif key in VIEW_FIELDS:
+                result[key] = [scalar(v) for v in item] if isinstance(item, list) else scalar(item)
+            elif key in VIEW_PRIVATE:
+                result[key] = hidden
+            else:
+                result["[other field %d]" % i] = hidden
+        return result
+    return section(config)
+
+
+def config_lines(raw, reveal=False):
+    """Keep the whole viewer in memory. Never pass config content to a shell or pager."""
+    if reveal:
+        # Preserve physical lines and make terminal controls and non-ASCII text explicit.
+        text = raw.decode("utf-8").expandtabs(4).encode("ascii", "backslashreplace").decode()
+        return text.rstrip("\n").split("\n") or [""]
+    obj = strict_json(raw)
+    # Bound pretty-print expansion for large or pathological input.
+    pending = [(obj, 0)]
+    count = 0
+    while pending:
+        node, level = pending.pop()
+        count += 1
+        require(level <= 48 and count <= 100000, "Config is too complex for the viewer.")
+        if isinstance(node, (list, dict)):
+            require(len(node) + len(pending) + count <= 100000, "Config is too large for the viewer.")
+            children = node.values() if isinstance(node, dict) else node
+            pending.extend((child, level + 1) for child in children)
+    return json.dumps(masked_config(obj), indent=2, ensure_ascii=True, allow_nan=False).splitlines()
 
 
 # Interactive screens ----------------------------------------------------------
@@ -1600,6 +1784,8 @@ class Screen:
         deadline = time.monotonic() + expires
         offset = 0
         while True:
+            if expires and time.monotonic() >= deadline:
+                return
             h, w, x, n = self.frame(title)
             rows = []
             for line in lines:
@@ -1668,12 +1854,20 @@ class Screen:
                     value += k
         finally:
             self.cursor(False)
+            if hidden:
+                with contextlib.suppress(cu.error):
+                    cu.flushinp()
             self.w.erase()
             self.w.refresh()
 
     def confirm(self, title, lines, risky=False):
+        # Do not let leftover input from a paste approve the next action.
+        with contextlib.suppress(cu.error):
+            cu.flushinp()
         self.page(title, lines, "Y  Confirm      Esc  Cancel", ("y",))
         if risky:
+            with contextlib.suppress(cu.error):
+                cu.flushinp()
             desc = [x[0] if isinstance(x, tuple) else x for x in lines[:2]]
             response = self.prompt(title, "Type YES in capitals to continue", desc=desc)
             if response != "YES":
@@ -1741,6 +1935,7 @@ class Screen:
         self.note = "Saved fingerprint " + new + " for future exports."
 
     def configure(self):
+        previous = self.g.profile_snapshot()
         while True:
             info = []
             keys = ("a", "i", "m")
@@ -1820,8 +2015,9 @@ class Screen:
                     lines.append("Use a tunnel QR or link file for larger profiles.")
             self.confirm("Save client settings", lines, bool(missing))
             self.busy("Testing an equivalent client configuration with Xray...")
-            self.g.check_snapshot(self.raw)
+            self.g.check_client(self.raw, previous)
             check_profile(self.g, p)
+            self.g.check_client(self.raw, previous)
             self.g.save_profile(p)
             self.profile = p
             self.note = "Client settings saved locally."
@@ -1904,6 +2100,114 @@ class Screen:
             self.note = "Rotated " + name + "."
             self.show_qr(self.users[idx])
 
+    def config_view(self):
+        """Read-only disk snapshot. Never reuse the unmasked view after leaving it."""
+        raw, _ = self.g.load()
+        lines = config_lines(raw)
+        top = left = 0
+        term, match = "", -1
+        while True:
+            action, top, left, term, match = self.config_pager(lines, top, left, term, match)
+            if action == "reload":
+                raw, _ = self.g.load()
+                lines = config_lines(raw)
+                top = left = 0
+                term, match = "", -1
+                continue
+            if action != "reveal":
+                return
+            try:
+                self.confirm("Reveal server secrets", [
+                    ("Show the original file for up to %d seconds?" % REVEAL_SECONDS, 4),
+                    "This includes private keys, device IDs and proxy passwords.",
+                    "Use a private terminal. Logs, scrollback and screen recordings can retain the text.",
+                    "Esc hides the file. No changes will be made."], True)
+                self.g.check_snapshot(raw)
+                self.config_pager(config_lines(raw, reveal=True), seconds=REVEAL_SECONDS)
+            except Cancel:
+                pass
+            finally:
+                self.w.erase()
+                self.w.refresh()
+
+    def config_pager(self, lines, top=0, left=0, term="", match=-1, seconds=0):
+        deadline = time.monotonic() + seconds
+        width = max(map(len, lines))
+        while True:
+            remaining = deadline - time.monotonic() if seconds else 0
+            if seconds and remaining <= 0:
+                return
+            h, w = self.w.getmaxyx()
+            if h < 12 or w < 50:
+                if seconds:
+                    return
+                self.resize_needed()
+                if keyname(self.key()) in (ESC, "q"):
+                    return "back", top, left, term, match
+                continue
+            self.w.erase()
+            room, cols = h-6, w-10
+            top = max(0, min(top, len(lines)-room))
+            left = max(0, min(left, width-cols))
+            if seconds:
+                title = " PRIVATE   /   original file   /   %ds" % math.ceil(remaining)
+                footer = " Arrows Scroll   PgUp/PgDn   Esc Hide"
+            else:
+                title = " Config   /   masked   /   read only"
+                footer = " / Find  N Next  F Reload  R Reveal  Esc Back"
+            self.put(0, 0, title.ljust(w-1), 4 if seconds else 7, True)
+            self.put(1, 1, str(self.g.file) if not self.g.demo else "Demo config.json", 1, False, w-2)
+            for i, line in enumerate(lines[top:top+room], top):
+                selected = i == match
+                self.put(3+i-top, 0, "%7d  " % (i+1) + line[left:left+cols],
+                         5 if selected else 0, selected, w-1)
+            status = " Lines %d-%d/%d   Col %d" % (top+1, min(len(lines), top+room), len(lines), left+1)
+            if term:
+                status += "   " + ("No match" if match < 0 else "Match on line %d" % (match+1))
+            else:
+                status += "   Arrows / PgUp / PgDn"
+            self.put(h-3, 0, status, 3, False, w-1)
+            self.put(h-2, 0, footer.ljust(w-1), 7, True)
+            self.w.refresh()
+            k = keyname(self.key(250 if seconds else -1))
+            if k in (ESC, "q") + ENTER:
+                return "back", top, left, term, match
+            if k in (cu.KEY_UP, "k"):
+                top -= 1
+            elif k in (cu.KEY_DOWN, "j"):
+                top += 1
+            elif k in (cu.KEY_LEFT, "h"):
+                left -= max(1, cols//2)
+            elif k in (cu.KEY_RIGHT, "l"):
+                left += max(1, cols//2)
+            elif k == cu.KEY_HOME:
+                top = left = 0
+            elif k == cu.KEY_END:
+                top, left = len(lines), 0
+            elif k == cu.KEY_NPAGE:
+                top += room
+            elif k == cu.KEY_PPAGE:
+                top -= room
+            elif seconds:
+                continue
+            elif k in ("f", "r"):
+                return ("reload" if k == "f" else "reveal"), top, left, term, match
+            elif k == "/" or (k == "n" and term):
+                if k == "/":
+                    try:
+                        term = self.prompt("Find masked setting", "Field name or visible text",
+                                           desc=["Searches the masked view only. Do not enter a secret."],
+                                           length=80).lower()
+                    except Cancel:
+                        continue
+                    match = -1
+                if term:
+                    start = match + 1 if match >= 0 else top
+                    match = next((i for i in ((start+j) % len(lines) for j in range(len(lines)))
+                                  if term in lines[i].lower()), -1)
+                    if match >= 0:
+                        top, left = max(0, match-2), max(0, lines[match].lower().find(term)-8)
+
     def backup_menu(self):
         ix = 0
         while True:
@@ -1932,7 +2236,8 @@ class Screen:
             if k in ("k",cu.KEY_UP):
                 ix = max(ix-1,0)
             if k in ENTER and backups:
-                raw = read_bytes(backups[ix])
+                mkdir_safe(self.g.backups)
+                raw = read_bytes(backups[ix], private=True)
                 nusers = len(inspect_config(strict_json(raw))[1])
                 self.confirm("Restore entire config", [("Restore "+backups[ix].name+"?",4),
                     f"The restored config includes {nusers} devices and can reactivate old accounts.",
@@ -1963,14 +2268,14 @@ class Screen:
             if key in ENTER:
                 self.show_qr(user)
                 return
-            self.require_profile(user)
+            snapshot = self.require_profile(user)
             client = device_client(self.c,user,self.profile)
             if key=="c":
                 self.confirm("Private client configuration", [
                     ("Reveal the UUID and complete client connection settings?",3),
                     "Anyone who copies them can use this account. This screen closes in 60 seconds.",
                     "Server private keys and Tor credentials are excluded."])
-                self.g.check_snapshot(self.raw)
+                self.g.check_client(self.raw, snapshot)
                 try:
                     self.page("Private client JSON", packed(client).decode().splitlines(),
                               " Up / Down Scroll    Enter Hide    60s timeout", ENTER, 60)
@@ -1984,18 +2289,18 @@ class Screen:
                     ("Save a private Xray outbound for this device?",3),
                     "The export contains the UUID and grants access.",
                     "This is an outbound fragment. For v2rayNG, use the QR or link file."])
-                self.g.check_snapshot(self.raw)
+                self.g.check_client(self.raw, snapshot)
                 path = self.g.export(".json",packed(client))
                 self.page("Private export", [("Saved client outbound with mode 0600",2),
                           str(path),"","Press E on the device list to clear local exports."])
 
-    def tunnel(self, user):
+    def tunnel(self, user, snapshot):
         if self.g.demo:
             self.page("Tunnel QR", [("Demo mode does not open network listeners.",3),
                 "In live mode, forward the phone's 127.0.0.1:18761 over SSH to the same address "
                 "on the gateway and scan the one-use QR in v2rayNG."])
             return
-        self.g.check_snapshot(self.raw)
+        self.g.check_client(self.raw, snapshot)
         uri = share_uri(self.c,user,self.profile)
         self.confirm("One-use subscription QR", [
             ("First, stop the v2rayNG proxy on the importing phone.",3),
@@ -2005,7 +2310,7 @@ class Screen:
             "Scan directly with v2rayNG. It may refresh other subscriptions too.",
             ("Do not share the QR. Anyone with the token and tunnel could claim it.",3)])
         delivered = False
-        self.g.check_snapshot(self.raw)
+        self.g.check_client(self.raw, snapshot)
         try:
             with LocalTransfer(uri) as session:
                 grid = matrix(session.url)
@@ -2038,7 +2343,7 @@ class Screen:
                     if k in (ESC,"q") + ENTER:
                         self.note = "Transfer cancelled. Local listener closed."
                         return
-                    if session.poll(lambda: self.g.check_snapshot(self.raw)):
+                    if session.poll(lambda: self.g.check_client(self.raw, snapshot)):
                         delivered = True
                         break
         finally:
@@ -2180,6 +2485,7 @@ class Screen:
             self.confirm("Install Xray-core", [
                 ("Xray "+installed+"  ->  "+target,1), ASSET+"  /  %.1f MiB" % (info["size"]/1048576),
                 "Published archive SHA-256",expected,
+                ("The archive and checksum come from the same release. Compare a trusted copy first.",3),
                 "Review the release notes at "+RELEASES+"/tag/v"+target, "",
                 "The archive and candidate config are checked before replacement. "
                 "A local binary copy and config snapshot will be kept.",
@@ -2187,7 +2493,7 @@ class Screen:
             def progress(done,total):
                 self.busy("Downloading Xray %s    %.1f / %.1f MiB" % (
                            target,done/1048576,(total or info["size"])/1048576))
-            self.busy("Downloading the verified release asset...")
+            self.busy("Downloading and checking the release archive...")
             binary = verified_binary(info,expected,progress)
         recovery, config = switch_core(self.g,self.raw,target,binary,original,self.busy)
         self.update_status()
@@ -2199,9 +2505,11 @@ class Screen:
     def require_profile(self, user):
         """Never jump from a device action into the setup wizard without consent."""
         self.g.check_snapshot(self.raw)
+        snapshot = self.g.profile_snapshot()
         self.profile = self.g.saved_profile(self.c)
         if self.profile:
-            return
+            self.g.check_client(self.raw, snapshot)
+            return snapshot
         name = clean(user.get("email") or "Selected device")
         choice = self.page("Device import", [
             (name,1), "", ("Client profile unavailable",3), self.g.profile_issue, "",
@@ -2211,14 +2519,14 @@ class Screen:
             " P Client setup    F Reload profile    Esc Back", ("p","f"))
         if choice=="p":
             self.configure()
-        else:
-            self.g.check_snapshot(self.raw)
-            self.profile = self.g.saved_profile(self.c)
-            require(self.profile, self.g.profile_issue)
+        snapshot = self.g.profile_snapshot()
+        self.profile = self.g.saved_profile(self.c)
+        require(self.profile, self.g.profile_issue)
+        self.g.check_client(self.raw, snapshot)
+        return snapshot
 
     def show_qr(self, user):
-        self.require_profile(user)
-        self.g.check_snapshot(self.raw)
+        snapshot = self.require_profile(user)
         uri = share_uri(self.c, user, self.profile)
         self.busy("Encoding the complete profile locally...")
         payload = qr_payload(uri)
@@ -2273,13 +2581,16 @@ class Screen:
                     self.put(h-2, x, foot.ljust(n), 7, True)
                 self.w.refresh()
                 k = keyname(self.key(1000))
+                if time.monotonic() >= deadline:
+                    self.note = "QR view closed after 90 seconds."
+                    return
                 if k in (ESC,"q") + ENTER:
                     return
                 if k == "s":
-                    self.tunnel(user)
+                    self.tunnel(user, snapshot)
                     return
                 if k == "l" or (k == "p" and grid):
-                    self.g.check_snapshot(self.raw)
+                    self.g.check_client(self.raw, snapshot)
                     if k == "p":
                         path = self.g.export(".png", qr_png(grid))
                         how = "View this image on a trusted screen. Use the v2rayNG QR scanner."
@@ -2297,6 +2608,7 @@ class Screen:
             self.w.refresh()
 
     def clear_exports(self):
+        mkdir_safe(self.g.exports)
         paths = [p for p in self.g.exports.iterdir() if
                  re.fullmatch(r"device-\d{8}-\d{6}-[0-9a-f]{6}\.(?:png|txt|json)", p.name)]
         if not paths:
@@ -2326,8 +2638,11 @@ class Screen:
             "P then F edits only the saved fingerprint. P then A lets you pick one after the port.",
             "On a QR screen, P writes a PNG and L writes a full link in a private text file.",
             "S on the QR screen creates a one-use subscription QR for a phone with an SSH tunnel.",
+            "Terminal size in columns x rows: 200 x 100 for all direct QR sizes, 80 x 30 for tunnel QR.",
             "E clears all local QR, JSON and link exports. Devices stay authorized.", "",
             ("SERVICE", 1),
+            "C opens the on-disk server config read-only. / searches the masked view, N finds the next match.",
+            "Arrows scroll the file. R requires confirmation to show the original file for 60 seconds.",
             "F reloads the config. T checks the file and service. B opens backup and recovery.",
             "U checks or installs Xray-core releases and restores local binary backups.",
             "M opens Xray Admin updates. C checks GitHub on request. R restores a manager backup offline.",
@@ -2392,9 +2707,9 @@ class Screen:
         self.put(h-4, x+1, msg, 3 if not self.note else 2, False, n-2)
         self.put(h-3, x, " Enter QR  V View  A Add  N Rename  R Rotate  D Remove  P Setup".ljust(n)
                  if n >= 63 else " Enter QR V View A Add N Rename R Rotate D Remove P Setup".ljust(n), 7, True)
-        keys = (" U Core  M Admin  B Backups  T Test  F Reload  E Clear  ? Help  Q Quit" if n >= 70 else
-                " U Core M Admin B Backups T Test F Reload E Clear ? Help Q Quit" if n >= 63 else
-                " U Core M Admin B Backup T Test F Load E Clear ? Help Q Quit")
+        keys = (" C Config  U Core  M Admin  B Backups  T Test  F Reload  E Clear  ? Help  Q Quit" if n >= 80 else
+                " C Config U Core M Admin B Backups T Test F Reload E Clear ? Help Q Quit" if n >= 72 else
+                " C Config U Core M Admin B Backup T Test F Load E Clear ? Q")
         self.put(h-2, x, keys.ljust(n), 1, True)
         self.w.refresh()
         return entries, pos, room
@@ -2425,6 +2740,8 @@ class Screen:
                     self.search = self.prompt("Filter", "Device label contains", length=63)
                 elif k == "?":
                     self.help()
+                elif k == "c":
+                    self.config_view()
                 elif k in ("f",cu.KEY_F5,"t"):
                     self.busy("Reading the configuration...")
                     self.refresh()
@@ -2502,6 +2819,8 @@ def launch(gw, check):
             if n < len(users):
                 print("Larger profiles: Enter then S for a tunnel QR, or L for a complete link file.")
         if not gw.demo:
+            if gw.file.stat().st_mode & 0o004:
+                print("Warning: config.json is world-readable. Restrict read access to root and the Xray service.")
             require(gw.active(), "Service is inactive or systemctl is unavailable.")
             print("xray.service: active")
         return
@@ -2515,7 +2834,7 @@ def launch(gw, check):
 def main():
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0,0))
-    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    os.environ["PATH"] = SAFE_PATH
     parser = argparse.ArgumentParser(description="Manage the local vless-in gateway and v2rayNG profiles.")
     parser.add_argument("--version", action="version", version="xray-admin " + VERSION)
     parser.add_argument("--demo", action="store_true", help="try disposable sample devices without root or Xray")

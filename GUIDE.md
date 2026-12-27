@@ -1,4 +1,4 @@
-# Xray Admin 1.4.0
+# Xray Admin 1.5.0
 
 Xray Admin is a keyboard-driven Linux terminal app for a VLESS + REALITY gateway. Issue a separate credential for each device, scan a profile into v2rayNG, manage device-specific onion routes and update Xray-core or the manager from the same terminal. Both release checks are manual.
 
@@ -19,8 +19,8 @@ This release targets a specific gateway layout. It does not provision a new serv
 | Component | Expected setup |
 | --- | --- |
 | Host | Linux with systemd, Python 3.9+ with curses, a UTF-8 color terminal and system CA certificates |
-| Configuration | One regular, unlinked file at `/usr/local/etc/xray/config.json` containing strict JSON without comments |
-| Service | `xray.service` and a working Xray-core executable in the system path. Designed for the 26.12.22 configuration format |
+| Configuration | One root-owned regular file at `/usr/local/etc/xray/config.json` containing strict UTF-8 JSON without comments. No links, group writes or public writes |
+| Service | `xray.service` and trusted root-owned Xray and systemctl executables. Designed for the 26.12.22 configuration format |
 | Inbound | One `vless-in` inbound using RAW/TCP and REALITY, with a `users` or `clients` list |
 | Device routing | A shared `.onion` fallback rule using the flat SOCKS outbound `onion` with just `address` and `port` in its settings. Adding devices depends on this layout |
 | Core updater | Linux amd64, root-owned `/usr/local/bin/xray`, and a running service whose main process executes that file |
@@ -43,7 +43,9 @@ If the check succeeds and your configuration matches the supported layout, launc
 
 ## Upgrade the manager from an earlier version
 
-From 1.3.0, use the [manual updater](#manual-manager-updates) with **M → C → I**. If you have 1.2.0 or earlier, or prefer to install from the signed bundle, follow the shell procedure below.
+From 1.3.0 or 1.4.0, use the [manual updater](#manual-manager-updates) with **M → C → I**. If you have 1.2.0 or earlier, or prefer to install from the signed bundle, follow the shell procedure below.
+
+Check the [file and directory requirements](SECURITY.md#gateway-checks) before upgrading. Version 1.5 checks ownership and permissions more strictly. Run `xray-admin --check` after installing to test the live gateway. The updater's isolated demo check cannot verify the live service or its file permissions.
 
 Close the running manager. Verify the signed archive as an ordinary user, then run the following in a root shell from the extracted directory. It verifies the staged copy and checks the configuration before replacing the manager. It keeps your profiles, backups and device records. The upgrade itself does not restart Xray.
 
@@ -56,7 +58,7 @@ Close the running manager. Verify the signed archive as an ordinary user, then r
   stage=$(mktemp -d ./.admin.XXXXXXXX)
   trap 'rm -f "$stage/xray-admin" && rmdir "$stage"' EXIT
   install -o root -g root -m 0755 "$src" "$stage/xray-admin"
-  echo "df063ac4fec3e8ea1488c38c8329b37aa24a80f34cbadce16d957f89a56e85fc  $stage/xray-admin" | sha256sum -c -
+  echo "e4fbda080adc3c64c03fb27ebbf3419fb9f0c02f7375fb7c0c5c98cc8182cd66  $stage/xray-admin" | sha256sum -c -
   "$stage/xray-admin" --check
   old=$(mktemp /root/xray-admin.previous.XXXXXXXX)
   cp -p ./xray-admin "$old"
@@ -93,12 +95,23 @@ Select a device and press **N**. Enter a unique label, review how many routing r
 
 **Enter** opens the selected device's import screen. If no valid endpoint is available, it explains the missing or incompatible setting. Press **P** to configure the shared endpoint or **F** to reload a profile saved separately. An existing valid profile is reused, including compatible profiles saved by v1.1.0. Run `xray-admin --check` to see the profile status. Reordering the server settings does not by itself require new credentials.
 
+## View the server configuration
+
+Press **C** on the device list to inspect the on-disk `/usr/local/etc/xray/config.json` without making changes. This is the server file. Use **V** for a device or **V → C** for its generated client JSON.
+
+The default view formats JSON for reading and masks credentials, addresses and unrecognized settings. It still shows routing tags, protocols, ports and other selected values. Treat even a masked screenshot as private. Use arrows to move horizontally or vertically, **PgUp / PgDn** to scroll, and **Home / End** to jump. **/** searches visible text, **N** moves to the next result and **F** reads a fresh snapshot from disk. Search only for nonsecret text.
+
+On a trusted terminal, **R → Y** followed by typing `YES` and pressing **Enter** displays the original file for up to 60 seconds. This exposes server private keys and every device's credentials. **Esc** hides it immediately. The full view preserves physical lines and escapes non-ASCII text for display. Its line numbers can differ from those in the formatted view. Neither view opens an external editor, invokes a pager or creates a copy on disk.
+
+The viewer cannot determine whether the running service has reloaded an external edit. Use **F** on the device list to refresh the manager's working copy. **T** tests the configuration and checks the service.
+
 ## Keyboard reference
 
 | Key | Action |
 | --- | --- |
 | **↑ / ↓**, **J / K**, **/** | Select or filter a device. **Esc** clears a filter or cancels an action |
 | **A** | Add a device with a fresh UUID |
+| **C** | Read the masked server configuration. **R** starts a separate confirmation to reveal it |
 | **N** | Rename the device and its matching routing entries without rotating the UUID |
 | **Enter** | Open the profile. **P** saves a PNG when the QR fits, **L** saves the full link, **S** opens one-use transfer setup |
 | **V** | Inspect the selected device's flow, masked ID, onion route, SOCKS destination and shared parameters |
@@ -116,6 +129,18 @@ Select a device and press **N**. Enter a unique label, review how many routing r
 | **?**, **Q** | Help or exit |
 
 The device view shows the server record and generated client settings. It cannot see overrides saved on the phone. A dedicated onion route uses distinct SOCKS credentials and a rule ahead of the shared fallback. Stream isolation depends on the receiving Tor SocksPort configuration. Removing a device prunes a recognized exclusive route and retains a referenced outbound. Ambiguous routing requires manual review.
+
+## Terminal size
+
+Use a UTF-8 color terminal with a monospaced font and solid half-block characters. The sizes below are columns × rows in the TUI's actual window or pane.
+
+| Use | Suggested size | Minimum |
+| --- | --- | --- |
+| Device list and config viewer | 100 × 35 | 62 × 17 |
+| One-use SSH tunnel QR | 80 × 30 | 62 × 23 including the device list |
+| Any direct QR that fits one code | 200 × 100 | 186 × 95 for the largest code |
+
+Use `stty size` to check the current size. It reports rows first. For a 200-column, 100-row terminal the result is `100 200`. If the text becomes too small, use a larger font with the tunnel QR or a private PNG export for a direct QR.
 
 ## Large profiles
 

@@ -358,6 +358,203 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(self.g.saved_profile(self.cfg), self.profile)
 
 
+class SecurityAndViewerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.file = self.base / "config.json"
+        self.c = app.demo_config()
+        self.c["custom"] = {"token-name-only": "hidden extension data"}
+        ib, users, reality = app.inspect_config(self.c)
+        reality["mldsa65Seed"] = app.b64(secrets.token_bytes(32))
+        self.raw = app.packed(self.c)
+        app.write_private(self.file, self.raw)
+        self.g = app.Gateway(self.file, self.base / "state", True)
+        self.addCleanup(self.g.lock.close)
+        self.g.restart = mock.Mock(side_effect=AssertionError("unexpected restart"))
+        self.screen = object.__new__(app.Screen)
+        self.screen.g, self.screen.raw, self.screen.c = self.g, self.raw, self.c
+        self.screen.w = mock.Mock()
+        self.screen.w.getmaxyx.return_value = (24, 80)
+        self.screen.put = mock.Mock()
+        self.screen.key = mock.Mock()
+        self.screen.confirm = mock.Mock()
+        self.screen.prompt = mock.Mock()
+
+    def test_allowlisted_view_hides_credentials_and_unknown_keys(self):
+        ib, users, real = app.inspect_config(self.c)
+        self.c["outbounds"][0].setdefault("settings", {})["headers"] = {"Authorization": "exampleheader"}
+        confidential = [real["privateKey"], real["mldsa65Seed"], ib["settings"]["decryption"],
+                        *real["shortIds"], *real["serverNames"], "exampleheader",
+                        "token-name-only", "hidden extension data"] + [u["id"] for u in users]
+        for out in self.c["outbounds"]:
+            for field in ("user", "pass", "address"):
+                if field in out["settings"]:
+                    confidential.append(out["settings"][field])
+        data = app.packed(self.c)
+        masked = "\n".join(app.config_lines(data))
+        for item in confidential:
+            self.assertNotIn(item, masked)
+        self.assertIn('"privateKey": "[hidden]"', masked)
+        self.assertIn('"port": 8443', masked)
+        self.assertIn('"protocol": "vless"', masked)
+        self.assertIn('"outboundTag"', masked)
+        self.assertEqual("\n".join(app.config_lines(data, reveal=True)), data.decode().rstrip("\n"))
+        self.assertEqual(app.packed(self.c), data)
+
+    def test_viewer_search_scroll_and_reload_are_read_only(self):
+        s = self.screen
+        s.key.side_effect = ["/", "n", app.cu.KEY_NPAGE, app.cu.KEY_RIGHT, app.cu.KEY_HOME,
+                             app.cu.KEY_END, app.cu.KEY_PPAGE, "f", app.ESC]
+        s.prompt.return_value = "outboundTag"
+        with mock.patch.object(app, "cmd") as cmd, mock.patch.object(app, "github_bytes") as net:
+            s.config_view()
+            cmd.assert_not_called()
+            net.assert_not_called()
+        s.confirm.assert_not_called()
+        visible = [c.args[2] for c in s.put.call_args_list]
+        self.assertTrue(any("Match on line" in v for v in visible))
+        self.assertFalse(any("hidden extension data" in v for v in visible))
+        self.assertEqual(self.file.read_bytes(), self.raw)
+        self.assertFalse(list(self.g.exports.iterdir()))
+        self.assertFalse(self.g.backup_list())
+
+    def test_reveal_requires_confirmation_and_same_file(self):
+        s = self.screen
+        s.key.side_effect = ["r", app.ESC]
+        s.confirm.side_effect = app.Cancel
+        s.config_view()
+        self.assertTrue(s.confirm.call_args.args[2])
+        self.assertFalse(any("PRIVATE" in c.args[2] for c in s.put.call_args_list))
+        s.key.side_effect = ["r"]
+        s.confirm.side_effect = lambda *_: self.file.write_bytes(self.raw + b" ")
+        with self.assertRaisesRegex(app.Problem, "outside"):
+            s.config_view()
+        self.assertFalse(any("PRIVATE" in c.args[2] for c in s.put.call_args_list))
+
+    def test_private_view_clears_and_expires_without_reset(self):
+        s = self.screen
+        s.key.side_effect = ["r", app.ESC, app.ESC]
+        s.config_view()
+        self.assertTrue(any("PRIVATE" in c.args[2] for c in s.put.call_args_list))
+        self.assertIn("masked", [c.args[2] for c in s.put.call_args_list if c.args[0] == 0][-1])
+        s.key.reset_mock()
+        s.key.side_effect = [app.cu.KEY_DOWN]
+        with mock.patch.object(app.time, "monotonic", side_effect=[0, 1, 61]):
+            self.assertIsNone(s.config_pager(["test"], seconds=60))
+        s.key.assert_called_once_with(250)
+
+    def test_json_and_terminal_safety(self):
+        for raw in (b'{"n":NaN}', b'{"n":1e999}', b'{"a":1,"a":2}', b'"\xff"'):
+            with self.assertRaises(app.Problem):
+                app.strict_json(raw)
+        self.assertNotIn("\x1b", app.clean("one\x1b\ntwo"))
+        with self.assertRaises(app.Problem):
+            app.config_lines(b"["*51 + b"0" + b"]"*51)
+
+    def test_file_modes_links_and_size_limits(self):
+        p = self.base / "sensitive"
+        original = app.os.umask(0)
+        try:
+            app.write_private(p, b"one")
+        finally:
+            app.os.umask(original)
+        self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(FileExistsError):
+            app.write_private(p, b"two")
+        with self.assertRaises(app.Problem):
+            app.read_bytes(p, limit=2)
+        link = self.base / "link"
+        link.symlink_to(p)
+        with self.assertRaises(app.Problem):
+            app.read_bytes(link)
+        app.os.link(p, self.base / "another")
+        with self.assertRaises(app.Problem):
+            app.read_bytes(p)
+        self.file.chmod(0o640)
+        self.assertEqual(app.read_bytes(self.file), self.raw)
+        with self.assertRaises(app.Problem):
+            app.read_bytes(self.file, private=True)
+        self.file.chmod(0o660)
+        with self.assertRaises(app.Problem):
+            self.g.load()
+
+    def test_lock_and_private_files(self):
+        with self.assertRaisesRegex(app.Problem, "Another"):
+            app.Gateway(self.file, self.g.root, True)
+        newlock = self.g.root / "other.lock"
+        newlock.symlink_to(self.file)
+        with self.assertRaises((OSError, app.Problem)):
+            app.instance_lock(newlock)
+        self.assertEqual(self.file.read_bytes(), self.raw)
+        app.write_private(self.g.clientfile, b"{}")
+        self.g.clientfile.chmod(0o644)
+        with self.assertRaises(app.Problem):
+            self.g.profile_snapshot()
+        with self.assertRaises(app.Problem):
+            self.g.export(".bin", b"unexpected")
+        self.g.exports.chmod(0o755)
+        with self.assertRaises(app.Problem):
+            self.g.export(".txt", b"test")
+
+    def test_external_profile_change_blocks_exports(self):
+        self.g.save_profile({"test": "one"})
+        captured = self.g.profile_snapshot()
+        self.g.check_client(self.raw, captured)
+        self.g.save_profile({"test": "two"})
+        with self.assertRaisesRegex(app.Problem, "settings changed"):
+            self.g.check_client(self.raw, captured)
+        self.assertFalse(list(self.g.exports.iterdir()))
+
+    def test_commit_detects_permissions_changed_during_validation(self):
+        changed = copy.deepcopy(self.c)
+        app.provision(changed, "new-one")
+        self.g.validate = mock.Mock(side_effect=lambda _: self.file.chmod(0o640))
+        with self.assertRaisesRegex(app.Problem, "metadata"):
+            self.g.commit(self.raw, app.packed(changed))
+        self.assertEqual(self.file.read_bytes(), self.raw)
+        self.g.restart.assert_not_called()
+
+    def test_process_environment_is_restricted(self):
+        with mock.patch.object(app.subprocess, "run") as run:
+            app.cmd(["/usr/bin/systemctl", "is-active", "xray.service"])
+        opts = run.call_args.kwargs
+        self.assertEqual(set(opts["env"]), {"PATH", "LC_ALL", "SYSTEMD_PAGER"})
+        self.assertEqual(opts["cwd"], "/")
+        self.assertFalse(opts.get("shell", False))
+
+    def test_release_redirects_stay_on_the_expected_resource(self):
+        handler = app.ReleaseRedirect()
+        meta = app.urllib.request.Request(app.ADMIN_API)
+        asset = app.urllib.request.Request(app.ADMIN_RELEASES + "/download/v1.5.0/example")
+        for req, dest in ((meta, app.API + "/latest"), (meta, "https://github.com/example"),
+                          (asset, "https://github.com/other/project"),
+                          (asset, "https://github.com/invalid\nvalue")):
+            with self.assertRaises(app.Problem):
+                handler.redirect_request(req, None, 302, "", {}, dest)
+        location = "https://release-assets.githubusercontent.com/fixture?download=1"
+        self.assertEqual(handler.redirect_request(asset, None, 302, "", {}, location).full_url, location)
+
+    def test_measured_qr_dimensions(self):
+        for data, size in (("http://127.0.0.1:18761/" + "x"*32, (42, 23)),
+                           ("x"*2953, (186, 95))):
+            grid = app.matrix(data)
+            self.assertEqual((len(grid)+1, len(app.halfblocks(grid))+2), size)
+        self.assertIsNone(app.matrix("x"*2954))
+
+    def test_loopback_request_validation(self):
+        service = object.__new__(app.LocalTransfer)
+        service.addr = "127.0.0.1:18761"
+        service.path = "/unit"
+        start = b"GET /unit HTTP/1.1\r\nHost: 127.0.0.1:18761\r\n"
+        self.assertTrue(service.valid(start + b"User-Agent: v2rayNG\r\n\r\n"))
+        for header in (b" Cookie: abc", b"Two words: abc", b"Host: second", b"Origin: null",
+                       b"Sec-Fetch-Site: cross-site", b"Forwarded: value", b"Expect: 100-continue",
+                       b"X-Test: incomplete\nline", b"Content-Length: 1"):
+            self.assertFalse(service.valid(start + header + b"\r\n\r\n"))
+
+
 class AdminUpdateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
