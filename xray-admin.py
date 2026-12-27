@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import resource
 import secrets
+import shlex
 import shutil
 import signal
 import stat
@@ -44,12 +45,13 @@ import urllib.error
 import urllib.request
 import zipfile
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 DEFAULT = Path("/usr/local/etc/xray/config.json")
 STATE = Path("/var/lib/xray-admin")
 VISION = "xtls-rprx-vision"
 ONION = r"regexp:\.onion$"
 PORT = 8443
+DEMO_PORT = 443
 UNIT = "xray.service"
 LIMIT = 8 * 1024 * 1024
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -68,6 +70,48 @@ FINGERPRINTS = (
 
 class Problem(Exception):
     """A diagnostic safe for terminal display."""
+
+
+class PathProblem(Problem):
+    """Show the same actionable, non-mutating diagnostic in the TUI and the CLI."""
+    def __init__(self, path, reason, fix, st=None):
+        raw = os.fsdecode(path)
+        safe = raw.isascii() and raw.isprintable()
+        display = raw if safe else ascii(raw)
+        self.lines = ["Path  " + display]
+        if st is not None:
+            self.lines.append("Mode  %04o (%s)   UID %d   GID %d" %
+                              (stat.S_IMODE(st.st_mode), stat.filemode(st.st_mode), st.st_uid, st.st_gid))
+        self.lines += [reason, "", "Recommended fix"]
+        if safe:
+            self.lines.extend(line.replace("{path}", shlex.quote(raw)) for line in fix.splitlines())
+        else:
+            self.lines.append("Inspect this path locally. Use a trusted path with a printable name.")
+        self.lines += ["", "After review, retry the installer or run xray-admin --check."]
+        super().__init__(" ".join(self.lines))
+
+
+def file_error(exc, fallback=None):
+    """Never guess an owner, grant broad access, or echo a program's stderr."""
+    path = exc.filename or fallback
+    if path is None:
+        return Problem("File operation failed. Check access and available disk space.")
+    if exc.errno == errno.ELOOP:
+        return PathProblem(path, "Refusing a symbolic link.",
+                           "Use a real, trusted file or directory here. Inspect the link first.\nnamei -l -- {path}")
+    if exc.errno == errno.EROFS:
+        return PathProblem(path, "The filesystem is read-only.",
+                           "Use a writable installation or state directory. Check the mount.\nfindmnt -T {path}")
+    if exc.errno in (errno.EPERM, errno.EACCES):
+        hint = ("Run the live manager as root. " if os.geteuid() != 0 else "")
+        return PathProblem(path, "Operating system denied access.",
+                           hint + "Check parent traversal, file access, ACLs and mount restrictions.\nnamei -l -- {path}")
+    if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.EEXIST):
+        return PathProblem(path, "Missing or unexpected filesystem entry.",
+                           "Restore the expected file or directory from a trusted source.\nnamei -l -- {path}")
+    if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+        return PathProblem(path, "Insufficient storage.", "Check free space and quotas on the target filesystem.")
+    return PathProblem(path, "File operation failed.", "Check the path and filesystem status.\nnamei -l -- {path}")
 
 
 class Cancel(Exception):
@@ -351,6 +395,8 @@ def public_value(kind, value):
         p = subprocess.run(["/usr/bin/openssl", "pkey", "-inform", "DER", "-pubout",
                             "-outform", "DER"], input=bytes.fromhex(prefix) + seed,
                            capture_output=True, timeout=8, env={"LC_ALL": "C"})
+    except PermissionError as exc:
+        raise file_error(exc, "/usr/bin/openssl") from None
     except (OSError, subprocess.TimeoutExpired):
         return None
     if p.returncode or len(p.stdout) != n + (12 if kind == "X25519" else 22):
@@ -569,31 +615,82 @@ def stamp():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
 
 
+def check_permissions(path, st, *, private=False, directory=False, executable=False, owner=0):
+    """Produce narrow repair suggestions. A diagnostic must never change the path."""
+    if stat.S_ISLNK(st.st_mode):
+        raise PathProblem(path, "Symbolic link in a protected path.",
+                          "Inspect the link. Use a real, trusted directory or file here.\nnamei -l -- {path}", st)
+    if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)):
+        kind = "directory" if directory else "regular file"
+        raise PathProblem(path, "Expected a " + kind + ".",
+                          "Check the path and restore the correct " + kind + ".\nnamei -l -- {path}", st)
+    if not directory and st.st_nlink != 1:
+        raise PathProblem(path, "Hard-linked file in a protected path.",
+                          "Inspect the links. Restore a separate, trusted copy with only one link.", st)
+    owner = os.geteuid() if private else owner
+    issues, fixes = [], []
+    if st.st_uid != owner:
+        who = "root" if owner == 0 else str(owner)
+        issues.append("Expected owner " + who + ".")
+        fixes += ["Verify the source and contents before changing ownership.",
+                  "chown --no-dereference " + who + " -- {path}"]
+    if private:
+        mode = 0o700 if directory else 0o600
+        if (st.st_mode & 0o077 if directory else st.st_mode & 0o7177):
+            issues.append("Private state requires mode %04o." % mode)
+            fixes.append("chmod %04o -- {path}" % mode)
+    else:
+        changes = []
+        if not directory and st.st_mode & 0o6000:
+            issues.append("Unexpected setuid or setgid bit.")
+            changes.append("ug-s")
+        writable = ("g" if st.st_mode & 0o020 else "") + ("o" if st.st_mode & 0o002 else "")
+        if writable:
+            issues.append({"g": "Group write access is enabled.",
+                           "o": "Public write access is enabled.",
+                           "go": "Group and public write access are enabled."}[writable])
+            changes.append(writable + "-w")
+        if executable and not st.st_mode & 0o100:
+            issues.append("The owner cannot execute this file.")
+            changes.append("u+x")
+        if changes:
+            fixes.append("chmod " + ",".join(changes) + " -- {path}")
+    if issues:
+        raise PathProblem(path, " ".join(issues), "\n".join(fixes), st)
+
+
 def trusted_parents(path):
     require(path.is_absolute(), "Expected an absolute system path.")
-    for parent in path.parents:
-        st = parent.lstat()
-        require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
-                "System directories must be owned by root and protected against group and public writes.")
+    for parent in reversed(path.parents):
+        check_permissions(parent, parent.lstat(), directory=True)
 
 
 def trusted_command(name):
     command = shutil.which(name, path=SAFE_PATH)
-    require(command, "Missing required system program " + name + ".")
+    if not command:
+        # which() silently skips non-executable files. Diagnose those explicitly.
+        for directory in SAFE_PATH.split(os.pathsep):
+            candidate = Path(directory) / name
+            try:
+                st = candidate.lstat()
+            except FileNotFoundError:
+                continue
+            trusted_parents(candidate)
+            check_permissions(candidate, st, executable=True)
+            raise PathProblem(candidate, "Program is not executable.",
+                              "Inspect mount and execution restrictions.\nfindmnt -T {path}", st)
+        raise Problem("Missing required system program " + name + ". Install it in the system path.")
     path = Path(command)
     trusted_parents(path)
-    st = path.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o6022,
-            "Expected a trusted root-owned executable for " + name + ".")
+    check_permissions(path, path.lstat(), executable=True)
     return str(path)
 
 
-def check_file(st, *, private=False, limit=LIMIT):
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= limit,
-            "Expected one regular file within size limits, without symlinks or hardlinks.")
-    require(st.st_uid == os.geteuid() and not st.st_mode & (0o7177 if private else 0o6022),
-            "Private state files must be owned by the administrator with mode 0600." if private else
-            "Expected an administrator-owned file without group or public write access.")
+def check_file(path, st, *, private=False, limit=LIMIT):
+    check_permissions(path, st, private=private, owner=os.geteuid())
+    if st.st_size > limit:
+        raise PathProblem(path, "File exceeds the %d byte limit." % limit,
+                          "Review its contents and restore an appropriately sized copy.", st)
 
 
 def read_bytes(path, *, private=False, limit=LIMIT):
@@ -602,11 +699,11 @@ def read_bytes(path, *, private=False, limit=LIMIT):
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise Problem("Refusing a symlink in place of a regular file.") from None
+            raise file_error(exc, path) from None
         raise
     with os.fdopen(fd, "rb") as f:
         st = os.fstat(fd)
-        check_file(st, private=private, limit=limit)
+        check_file(path, st, private=private, limit=limit)
         data = f.read(st.st_size + 1)
         end = os.fstat(fd)
         require(len(data) == st.st_size == end.st_size and st.st_ctime_ns == end.st_ctime_ns
@@ -617,7 +714,7 @@ def read_bytes(path, *, private=False, limit=LIMIT):
 def instance_lock(path):
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
-        check_file(os.fstat(fd), private=True)
+        check_file(path, os.fstat(fd), private=True)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return os.fdopen(fd, "r+b")
     except BaseException as exc:
@@ -628,10 +725,11 @@ def instance_lock(path):
 
 
 def mkdir_safe(d):
-    d.mkdir(mode=0o700, exist_ok=True)
-    st = d.lstat()
-    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid() and not (st.st_mode & 0o077),
-            "Expected a private state directory owned by the current user (mode 0700).")
+    try:
+        d.mkdir(mode=0o700, exist_ok=True)
+    except FileExistsError:
+        pass  # Explain the wrong entry type or link below, without following it.
+    check_permissions(d, d.lstat(), directory=True, private=True)
 
 
 def cmd(args, seconds=15):
@@ -639,6 +737,8 @@ def cmd(args, seconds=15):
         return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=seconds, check=False, cwd="/",
                               env={"PATH": SAFE_PATH, "LC_ALL": "C", "SYSTEMD_PAGER": "cat"})
+    except PermissionError as exc:
+        raise file_error(exc, args[0]) from None
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -728,6 +828,8 @@ class Gateway:
             require(verified == dict(p, binding=verified["binding"]),
                     "The saved client parameters no longer match the gateway.")
             return verified
+        except PathProblem:
+            raise
         except Problem as exc:
             self.profile_issue = str(exc)
         except (ValueError, TypeError, AttributeError, KeyError):
@@ -795,12 +897,14 @@ class Gateway:
             os.chown(path, st.st_uid, st.st_gid)
         shutil.copystat(self.file, path)
         os.utime(path, None)
-        require(stat.S_IMODE(path.stat().st_mode) == stat.S_IMODE(st.st_mode),
-                "Could not preserve original permissions.")
+        if stat.S_IMODE(path.stat().st_mode) != stat.S_IMODE(st.st_mode):
+            raise PathProblem(self.file, "Could not preserve config permissions.",
+                              "Check the directory permissions and filesystem ACL support.\nnamei -l -- {path}", st)
         for attr in os.listxattr(self.file):
             if attr.startswith(("security.", "system.posix_acl_")):
-                require(os.getxattr(path, attr) == os.getxattr(self.file, attr),
-                        "Could not preserve config security attributes.")
+                if os.getxattr(path, attr) != os.getxattr(self.file, attr):
+                    raise PathProblem(self.file, "Config security attributes could not be preserved.",
+                                      "Review the filesystem ACL and security policy before retrying.", st)
         with path.open("rb") as f:
             os.fsync(f.fileno())
 
@@ -892,7 +996,7 @@ def demo_config():
     """Synthetic devices and RFC-reserved addresses only."""
     c = {
         "inbounds": [
-            {"tag": "dokodemo-in", "protocol": "tunnel", "port": 8443,
+            {"tag": "dokodemo-in", "protocol": "tunnel", "port": DEMO_PORT,
              "settings": {"rewritePort": 4431, "rewriteAddress": "127.0.0.1"}},
             {"tag": "vless-in", "protocol": "vless", "listen": "127.0.0.1", "port": 4431,
              "settings": {"users": [], "decryption": "mlkem768x25519plus.native.600s." +
@@ -1091,7 +1195,7 @@ def current_core(gw, raw):
     path = Path(gw.bin)
     require(path==CORE_PATH, "Expected /usr/local/bin/xray. Other installations need manual review.")
     trusted_parents(path)
-    check_file(path.lstat(), limit=MAX_BIN)
+    check_file(path, path.lstat(), limit=MAX_BIN)
     gw.check_snapshot(raw)
     require(gw.active() and process_matches(gw,path),
             "Cannot verify that the active xray.service runs this binary. Check MainPID and the jail.")
@@ -1127,12 +1231,14 @@ def staged_binary(path, data):
         os.chown(temp,st.st_uid,st.st_gid)
         shutil.copystat(path, temp)
         os.utime(temp,None)
-        require(stat.S_IMODE(temp.stat().st_mode)==stat.S_IMODE(st.st_mode),
-                "Unable to preserve executable permissions.")
+        if stat.S_IMODE(temp.stat().st_mode) != stat.S_IMODE(st.st_mode):
+            raise PathProblem(path, "Could not preserve executable permissions.",
+                              "Review the parent directory and mounted filesystem.\nnamei -l -- {path}", st)
         for attr in os.listxattr(path):
             if attr.startswith(("security.","system.posix_acl_")):
-                require(os.getxattr(temp,attr)==os.getxattr(path,attr),
-                        "Unable to preserve executable attributes.")
+                if os.getxattr(temp,attr) != os.getxattr(path,attr):
+                    raise PathProblem(path, "Could not preserve executable security attributes.",
+                                      "Check the filesystem ACL and security policy.", st)
         with temp.open("rb") as f:
             os.fsync(f.fileno())
         yield temp
@@ -1299,6 +1405,8 @@ def verified_admin(version, assets, fingerprint):
                 cwd=td, env={"PATH": "/usr/bin:/bin", "OPENSSL_CONF": "/dev/null"},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=20, check=False)
+        except PermissionError as exc:
+            raise file_error(exc, "/usr/bin/openssl") from None
         except (OSError, subprocess.TimeoutExpired):
             raise Problem("OpenSSL could not verify the manager. Check /usr/bin/openssl.") from None
         require(check.returncode == 0, "Manager signature verification failed. "
@@ -1319,8 +1427,6 @@ def previous_admin(gw, path):
     match = ADMIN_BACKUP.fullmatch(path.name)
     require(path.parent == gw.root / "managers" and match, "Unexpected manager backup path.")
     mkdir_safe(path.parent)
-    st = path.lstat()
-    require(st.st_uid == os.geteuid() and not st.st_mode & 0o077, "Unsafe manager backup permissions.")
     data = read_bytes(path, private=True)
     require(hashlib.sha256(data).hexdigest() == match[3], "Manager backup hash mismatch.")
     return match[2], data
@@ -1329,11 +1435,14 @@ def previous_admin(gw, path):
 def admin_identity(gw):
     require(not gw.demo and os.geteuid() == 0 and Path(__file__).absolute() == ADMIN_PATH,
             "Run the installed /usr/local/sbin/xray-admin as root to replace it.")
+    return installed_admin_id()
+
+
+def installed_admin_id():
     trusted_parents(ADMIN_PATH)
     st = ADMIN_PATH.lstat()
-    require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == 0
-            and not st.st_mode & 0o6022 and st.st_mode & 0o100 and 0 < st.st_size <= MAX_SCRIPT,
-            "Expected one root-owned manager executable without writable group or other access.")
+    check_permissions(ADMIN_PATH, st, executable=True)
+    require(0 < st.st_size <= MAX_SCRIPT, "Unexpected manager size at " + str(ADMIN_PATH))
     return binary_id(ADMIN_PATH)
 
 
@@ -1342,27 +1451,91 @@ def admin_version_ok(path, version):
     return result and result.returncode == 0 and result.stdout.strip() == ("xray-admin " + version).encode()
 
 
+def test_admin_script(staged, version):
+    require(admin_version_ok(staged, version), "Manager candidate version check failed.")
+    trial = cmd([str(staged), "--demo", "--check"], 35)
+    require(trial and trial.returncode == 0, "Manager candidate failed its isolated test.")
+
+
+def install_manager(gw):
+    """Install an already verified script. The release installer authenticates it first."""
+    require(os.geteuid() == 0 and not gw.demo, "Run the signed installer as root.")
+    dst = ADMIN_PATH
+    trusted_parents(dst.parent)
+    try:
+        dst.parent.mkdir(mode=0o755)
+    except FileExistsError:
+        pass
+    else:
+        dst.parent.chmod(0o755)
+    trusted_parents(dst)
+    script = read_bytes(Path(__file__).absolute(), limit=MAX_SCRIPT)
+    try:
+        dst.lstat()
+    except FileNotFoundError:
+        # Test beside the destination. A hard link publishes the complete file
+        # atomically without overwriting a file created by another process.
+        with tempfile.TemporaryDirectory(prefix=".xray-admin-", dir=dst.parent) as td:
+            staged = Path(td) / dst.name
+            write_private(staged, script)
+            os.chown(staged, 0, 0)
+            staged.chmod(0o755)
+            test_admin_script(staged, VERSION)
+            with staged.open("rb") as f:
+                os.fsync(f.fileno())
+            identity = binary_id(staged)[:2]
+            os.link(staged, dst)
+            try:
+                staged.unlink()
+                sync_dir(dst.parent)
+                require(admin_version_ok(dst, VERSION), "Installed manager check failed.")
+            except BaseException:
+                if binary_id(dst)[:2] == identity:
+                    dst.unlink()
+                    sync_dir(dst.parent)
+                raise
+    else:
+        original = installed_admin_id()
+        old = read_bytes(dst, limit=MAX_SCRIPT)
+        if old == script:
+            require(admin_version_ok(dst, VERSION), "Installed manager cannot execute. Check /usr/local/sbin.")
+            print("Xray Admin " + VERSION + " is already installed.")
+            return
+        match = re.search(rb'(?m)^VERSION = "([0-9.]+)"$', old[:8192])
+        require(old.startswith(b'#!/usr/bin/python3 -I\n"""Local administrator for an Xray ') and match,
+                "Unrecognized file at " + str(dst) + ". Review it manually. Nothing was replaced.")
+        previous = match[1].decode("ascii")
+        require(re.fullmatch(ADMIN_VER, previous) and vernum(previous) < vernum(VERSION),
+                "Existing manager is newer or differs at the same version. No changes made.")
+        backup = replace_manager(gw, original, previous, VERSION, script, installed_admin_id)
+        print("Previous manager saved at " + str(backup))
+        print("Use M then R for offline rollback.")
+    print("Installed Xray Admin " + VERSION + " at " + str(dst))
+
+
 def switch_admin(gw, original, version, script):
     """Replace only the manager. The running manager owns the gateway lock throughout."""
+    return replace_manager(gw, original, VERSION, version, script, lambda: admin_identity(gw))
+
+
+def replace_manager(gw, original, old_version, version, script, identity):
     path = ADMIN_PATH
-    require(re.fullmatch(ADMIN_VER, version) and version != VERSION and 0 < len(script) <= MAX_SCRIPT,
+    require(re.fullmatch(ADMIN_VER, version) and version != old_version and 0 < len(script) <= MAX_SCRIPT,
             "Select a different valid manager version.")
-    require(admin_identity(gw) == original and admin_version_ok(path, VERSION),
+    require(identity() == original and admin_version_ok(path, old_version),
             "Installed manager changed. Reopen it and try again.")
     old = read_bytes(path)
     with staged_binary(path, script) as staged:
-        require(admin_version_ok(staged, version), "Manager candidate version check failed.")
-        trial = cmd([str(staged), "--demo", "--check"], 35)
-        require(trial and trial.returncode == 0, "Manager candidate failed its isolated test.")
+        test_admin_script(staged, version)
         folder = gw.root / "managers"
         mkdir_safe(folder)
         sync_dir(gw.root)
-        backup = folder / (stamp() + "-xray-admin-" + VERSION + "-" + hashlib.sha256(old).hexdigest() + ".py")
+        backup = folder / (stamp() + "-xray-admin-" + old_version + "-" + hashlib.sha256(old).hexdigest() + ".py")
         write_private(backup, old)
         sync_dir(folder)
-        require(previous_admin(gw, backup) == (VERSION, old), "Could not verify the manager backup.")
+        require(previous_admin(gw, backup) == (old_version, old), "Could not verify the manager backup.")
         with staged_binary(path, old) as undo:
-            require(admin_identity(gw) == original, "Manager changed during update. Replacement cancelled.")
+            require(identity() == original, "Manager changed during update. Replacement cancelled.")
             new_id = binary_id(staged)[:2]
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
             try:
@@ -1375,10 +1548,10 @@ def switch_admin(gw, original, version, script):
                         require(binary_id(path)[:2] == new_id, "Manager was replaced externally.")
                         os.replace(undo, path)
                         sync_dir(path.parent)
-                        require(admin_version_ok(path, VERSION), "Recovery check failed.")
+                        require(admin_version_ok(path, old_version), "Recovery check failed.")
                     except BaseException:
                         raise Problem("Check the manager manually. Recovery copy: " + str(backup)) from None
-                    raise Problem("Installation failed. Restored Xray Admin " + VERSION + ".") from None
+                    raise Problem("Installation failed. Restored Xray Admin " + old_version + ".") from None
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     return backup
@@ -1679,6 +1852,8 @@ def check_profile(gw, profile):
         write_private(file, packed(client))
         try:
             gw.validate(file)
+        except PathProblem:
+            raise
         except Problem:
             raise Problem("Xray rejected the local client profile. Check the connection values.") from None
 
@@ -2780,10 +2955,12 @@ class Screen:
             except Cancel:
                 pass
             except (Problem,OSError) as exc:
-                self.update_status()
                 try:
-                    message = str(exc) if isinstance(exc,Problem) else "File operation failed. Check access and free space."
-                    self.page("Attention", [(message,4), "", "Use F to reload the current configuration."])
+                    issue = file_error(exc) if isinstance(exc, OSError) else exc
+                    if isinstance(issue, PathProblem):
+                        self.page("File access", [(issue.lines[0], 4), *issue.lines[1:]], " Enter Back   Esc Back")
+                    else:
+                        self.page("Attention", [(str(issue), 4), "", "Use F to reload the current configuration."])
                 except Cancel:
                     pass
 
@@ -2810,6 +2987,8 @@ def launch(gw, check):
             try:
                 client_profile(c, "gateway.example.org", gateway_port(c))
                 print("Automatic public key setup: available")
+            except PathProblem:
+                raise
             except Problem as exc:
                 print("Automatic setup: " + clean(exc))
                 print("Use P then I with a working local share link, or P then M.")
@@ -2820,7 +2999,9 @@ def launch(gw, check):
                 print("Larger profiles: Enter then S for a tunnel QR, or L for a complete link file.")
         if not gw.demo:
             if gw.file.stat().st_mode & 0o004:
-                print("Warning: config.json is world-readable. Restrict read access to root and the Xray service.")
+                print("Warning: " + str(gw.file) + " is world-readable.")
+                print("Verify Xray has owner or group read access before running chmod o-r -- " +
+                      shlex.quote(str(gw.file)))
             require(gw.active(), "Service is inactive or systemctl is unavailable.")
             print("xray.service: active")
         return
@@ -2835,15 +3016,29 @@ def main():
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0,0))
     os.environ["PATH"] = SAFE_PATH
-    parser = argparse.ArgumentParser(description="Manage the local vless-in gateway and v2rayNG profiles.")
+    parser = argparse.ArgumentParser(description="Manage the local vless-in gateway and v2rayNG profiles.",
+                                     allow_abbrev=False)
     parser.add_argument("--version", action="version", version="xray-admin " + VERSION)
     parser.add_argument("--demo", action="store_true", help="try disposable sample devices without root or Xray")
     parser.add_argument("--check", action="store_true", help="check config and service without editing or restarting")
+    parser.add_argument("--install", action="store_true",
+                        help="test and install this verified copy on an existing gateway")
     parser.add_argument("--check-update", action="store_true",
                         help="compare installed Xray with GitHub's latest stable release without installing")
     parser.add_argument("--check-admin-update", "--check-self-update", action="store_true",
                         help="manually check Xray Admin releases on GitHub without installing")
     args = parser.parse_args()
+    if args.install:
+        require(not (args.check or args.demo or args.check_update or args.check_admin_update),
+                "Use --install on its own.")
+        require(os.geteuid() == 0, "Run the signed installer as root.")
+        gw = Gateway(DEFAULT, STATE)
+        try:
+            launch(gw, True)
+            install_manager(gw)
+        finally:
+            gw.lock.close()
+        return
     if args.check_admin_update:
         require(not (args.check or args.demo or args.check_update), "Use --check-admin-update on its own.")
         print("Installed Xray Admin " + VERSION)
@@ -2872,8 +3067,10 @@ def main():
             write_private(d / "config.json", packed(c))
             gw = Gateway(d/"config.json", d/"state", True)
             try:
-                p = client_profile(c, "gateway.example.org", 8443)
+                p = client_profile(c, "gateway.example.org", gateway_port(c))
                 gw.save_profile(p)
+            except PathProblem:
+                raise
             except Problem:
                 pass
             launch(gw, args.check)
@@ -3802,9 +3999,12 @@ if __name__ == "__main__":
         main()
     except KeyboardInterrupt:
         sys.exit(130)
-    except Problem as exc:
-        sys.exit("xray-admin: " + clean(exc))
-    except (OSError, locale.Error, cu.error):
-        sys.exit("xray-admin: check file permissions, terminal settings and available disk space.")
+    except (Problem, OSError) as exc:
+        issue = file_error(exc) if isinstance(exc, OSError) else exc
+        if isinstance(issue, PathProblem):
+            sys.exit("xray-admin: file access\n" + "\n".join(clean(line) for line in issue.lines))
+        sys.exit("xray-admin: " + clean(issue))
+    except (locale.Error, cu.error):
+        sys.exit("xray-admin: check the terminal settings and locale.")
     except Exception:
         sys.exit("xray-admin: unexpected error. Check the config layout and service status before retrying.")

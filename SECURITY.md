@@ -22,7 +22,15 @@ xray-admin --check
 - Keep `/var/lib/xray-admin` and its subdirectories private to root with mode `0700`. Profiles, exports, snapshots and executable backups are created with mode `0600`. Delete unneeded exports with **E**. Keep recovery copies protected. Old config backups can restore revoked credentials.
 - If a check fails, review the specific path from a separate administration session. Avoid recursive ownership or permission changes. Test service access before restarting. The manager does not need to restart Xray to inspect the file.
 
-## Review of version 1.5.0
+Permission errors include the affected path, file mode and numeric owner and group when available. Review the suggested command before running it. For links and ambiguous OS errors the manager suggests inspection instead of guessing access rights. After correcting the reported path, rerun `xray-admin --check` or repeat a failed first installation.
+
+## Installing a release
+
+Compare the SHA-256 in the install block against a trusted copy before using it. The block checks the downloaded installer before passing it to Bash. The installer pins the release's ML-DSA-87 public key, verifies the signed archive and checks the script hash. The release-specific key is independent of all server credentials. Instructions and files obtained from the same compromised source could both be replaced. The [manual verification procedure](VERIFY.md) supports a separately obtained key fingerprint.
+
+Use `--install` only with an already authenticated script. This command performs local compatibility checks and installation. It cannot authenticate the file that is already executing. If an existing executable has an unexpected owner, contents or access rights, verify the original source before making any changes.
+
+## Review of version 1.6.0
 
 | Area | Controls checked |
 | --- | --- |

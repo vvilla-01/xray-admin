@@ -1,4 +1,4 @@
-# Xray Admin 1.5.0
+# Xray Admin 1.6.0
 
 Xray Admin is a keyboard-driven Linux terminal app for a VLESS + REALITY gateway. Issue a separate credential for each device, scan a profile into v2rayNG, manage device-specific onion routes and update Xray-core or the manager from the same terminal. Both release checks are manual.
 
@@ -10,7 +10,7 @@ Download the archive from the project page and [verify it](VERIFY.md). From the 
 python3 -I xray-admin.py --demo
 ```
 
-The demo uses temporary data and synthetic devices. You can add a device, inspect its settings, export a QR, rotate its UUID and restore a snapshot. **Q** exits and deletes the demo files. No root access, live proxy, download or transfer listener is needed. Automatic key setup needs a compatible local OpenSSL.
+The demo uses temporary data, synthetic devices and `gateway.example.org:443`. The example port has no effect on live listeners or saved endpoints. You can add a device, inspect its settings, export a QR, rotate its UUID and restore a snapshot. **Q** exits and deletes the demo files. No root access, live proxy, download or transfer listener is needed. Automatic key setup needs a compatible local OpenSSL.
 
 ## Check compatibility before installing
 
@@ -31,21 +31,38 @@ Keep a separate console or administration session available. Changes to devices,
 
 ## Install
 
-Review the script before running it as root. On Debian-based hosts the usual prerequisites are `python3`, `openssl` and `ca-certificates`. After extracting the verified archive, open a root shell in its directory and run
+For a new installation or an upgrade, close the manager and use the [copy-paste installer](https://github.com/vvilla-01/xray-admin/tree/v1.6.0#quick-install) in Bash. It needs curl, GNU coreutils, tar, Python 3.9+ with curses, system CA certificates and OpenSSL 3.5+ with ML-DSA-87. Run as root or with sudo. It does not install packages or provision Xray.
+
+The command checks the installer's SHA-256 before running it. The installer checks the pinned public key and verifies the archive signature before extracting the manager. Compare the installer hash with a trusted independent copy. See [verification](VERIFY.md) for a manual alternative.
+
+The installer checks the live config, saved profile when present and service status before installing. It tests the candidate in demo mode. A recognized older manager is backed up under `/var/lib/xray-admin/managers/` and can be restored with **M → R**. Repeating the command with the same executable leaves it in place. The installer refuses a downgrade, an unknown file or a different copy of the same version. It does not restart Xray or change your config or profile.
+
+If you have already verified and extracted the archive, run this as root from the verified directory for an offline installation.
 
 ```bash
-sha256sum -c SHA256SUMS &&
-install -o root -g root -m 0755 xray-admin.py /usr/local/sbin/xray-admin &&
-/usr/local/sbin/xray-admin --check
+/usr/bin/python3 -I -B ./xray-admin.py --install
 ```
 
 If the check succeeds and your configuration matches the supported layout, launch `/usr/local/sbin/xray-admin`. The manager stores its state under `/var/lib/xray-admin/`. Installing over a prior version of the manager retains that directory. To remove only the manager, remove its executable and keep the data directory until you have reviewed the backups.
 
+### Resolve a permission error
+
+Read the **Path**, **Mode** and **Recommended fix** in the terminal. Startup errors and `--check` print the diagnostic directly. During an interactive session the **File access** screen shows the same details. The manager never runs a suggested repair.
+
+For example, if the only error is group write access on the root-owned directory `/usr/local/etc/xray` with mode `0775`, review that directory, then run the following as root.
+
+```bash
+chmod g-w -- /usr/local/etc/xray
+xray-admin --check
+```
+
+This changes that directory to `0755` and preserves the group and mode of `config.json`. For an interrupted first installation, repeat the install block after review. For a link, a wrong owner or an access denial, inspect the reported path and its provenance first. Avoid recursive changes.
+
 ## Upgrade the manager from an earlier version
 
-From 1.3.0 or 1.4.0, use the [manual updater](#manual-manager-updates) with **M → C → I**. If you have 1.2.0 or earlier, or prefer to install from the signed bundle, follow the shell procedure below.
+From 1.3.0, 1.4.0 or 1.5.0, use the [manual updater](#manual-manager-updates) with **M → C → I**. If you have 1.2.0 or earlier, or prefer to install from the signed bundle, follow the shell procedure below.
 
-Check the [file and directory requirements](SECURITY.md#gateway-checks) before upgrading. Version 1.5 checks ownership and permissions more strictly. Run `xray-admin --check` after installing to test the live gateway. The updater's isolated demo check cannot verify the live service or its file permissions.
+Check the [file and directory requirements](SECURITY.md#gateway-checks) before upgrading. Version 1.6 names the affected path and gives repair instructions if a check fails. Run `xray-admin --check` after installing to test the live gateway. The updater's isolated demo check cannot verify the live service or its file permissions.
 
 Close the running manager. Verify the signed archive as an ordinary user, then run the following in a root shell from the extracted directory. It verifies the staged copy and checks the configuration before replacing the manager. It keeps your profiles, backups and device records. The upgrade itself does not restart Xray.
 
@@ -58,7 +75,7 @@ Close the running manager. Verify the signed archive as an ordinary user, then r
   stage=$(mktemp -d ./.admin.XXXXXXXX)
   trap 'rm -f "$stage/xray-admin" && rmdir "$stage"' EXIT
   install -o root -g root -m 0755 "$src" "$stage/xray-admin"
-  echo "e4fbda080adc3c64c03fb27ebbf3419fb9f0c02f7375fb7c0c5c98cc8182cd66  $stage/xray-admin" | sha256sum -c -
+  echo "1bd396f7a8294d873369fe82018cfbd03609e0603a48a6410e7177c3fd1dd056  $stage/xray-admin" | sha256sum -c -
   "$stage/xray-admin" --check
   old=$(mktemp /root/xray-admin.previous.XXXXXXXX)
   cp -p ./xray-admin "$old"

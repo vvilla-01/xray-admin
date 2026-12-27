@@ -4,6 +4,8 @@ import hashlib
 import importlib.util
 import io
 import json
+import shlex
+import stat
 import tarfile
 from pathlib import Path
 import secrets
@@ -20,6 +22,18 @@ spec.loader.exec_module(app)
 class DeviceTests(unittest.TestCase):
     def setUp(self):
         self.cfg = app.demo_config()
+
+    def test_demo_port_and_live_detection_are_independent(self):
+        c = self.cfg
+        self.assertEqual(app.gateway_port(c), 443)
+        with mock.patch.object(app, "public_value", return_value=app.b64(b"p" * 32)):
+            profile = app.client_profile(c, "gateway.example.org", app.gateway_port(c))
+        user = app.inspect_config(c)[1][0]
+        self.assertIn("@gateway.example.org:443?", app.share_uri(c, user, profile))
+        c["inbounds"][0]["port"] = 9443
+        self.assertEqual(app.gateway_port(c), 9443)
+        c["inbounds"].pop(0)
+        self.assertEqual(app.gateway_port(c), 8443)
 
     def test_reversible_device_changes(self):
         for dedicated in (True, False):
@@ -397,7 +411,7 @@ class SecurityAndViewerTests(unittest.TestCase):
         for item in confidential:
             self.assertNotIn(item, masked)
         self.assertIn('"privateKey": "[hidden]"', masked)
-        self.assertIn('"port": 8443', masked)
+        self.assertIn('"port": 443', masked)
         self.assertIn('"protocol": "vless"', masked)
         self.assertIn('"outboundTag"', masked)
         self.assertEqual("\n".join(app.config_lines(data, reveal=True)), data.decode().rstrip("\n"))
@@ -452,6 +466,69 @@ class SecurityAndViewerTests(unittest.TestCase):
         self.assertNotIn("\x1b", app.clean("one\x1b\ntwo"))
         with self.assertRaises(app.Problem):
             app.config_lines(b"["*51 + b"0" + b"]"*51)
+
+    def test_first_unsafe_parent_is_named_with_minimal_fix(self):
+        target = Path("/usr/local/etc/xray/config.json")
+        def info(path):
+            mode = 0o775 if path == target.parent else 0o755
+            return mock.Mock(st_mode=stat.S_IFDIR | mode, st_uid=0, st_gid=0)
+        with mock.patch.object(Path, "lstat", info), self.assertRaises(app.PathProblem) as failure:
+            app.trusted_parents(target)
+        lines = failure.exception.lines
+        self.assertIn("Path  /usr/local/etc/xray", lines)
+        self.assertIn("Mode  0775 (drwxrwxr-x)   UID 0   GID 0", lines)
+        self.assertIn("chmod g-w -- /usr/local/etc/xray", lines)
+        self.assertNotIn("config.json", str(failure.exception))
+
+    def test_file_access_dialog_reports_path_and_leaves_mode_intact(self):
+        self.file.chmod(0o662)
+        s = self.screen
+        s.draw = mock.Mock(return_value=([], 0, 8))
+        s.busy, s.page = mock.Mock(), mock.Mock()
+        s.last_status = app.time.monotonic()
+        s.resize_needed = mock.Mock(return_value=False)
+        s.key.side_effect = ["f", "q"]
+        s.run()
+        title, rows, _ = s.page.call_args.args
+        self.assertEqual(title, "File access")
+        self.assertEqual(rows[0][0], "Path  " + str(self.file))
+        self.assertIn("chmod go-w -- " + shlex.quote(str(self.file)), rows)
+        self.assertEqual(stat.S_IMODE(self.file.stat().st_mode), 0o662)
+        self.assertEqual(self.file.read_bytes(), self.raw)
+        self.g.restart.assert_not_called()
+
+    def test_specific_private_state_and_executable_fixes(self):
+        for kind, mode, opts, change in [
+                (stat.S_IFREG, 0o640, dict(private=True), "0600"),
+                (stat.S_IFDIR, 0o755, dict(private=True, directory=True), "0700"),
+                (stat.S_IFREG, 0o644, dict(executable=True), "u+x"),
+                (stat.S_IFREG, 0o646, {}, "o-w")]:
+            st = mock.Mock(st_uid=0, st_gid=0, st_nlink=1, st_mode=kind | mode)
+            path = "/test/one file's $(echo test)"
+            with mock.patch.object(app.os, "geteuid", return_value=0), self.assertRaises(app.PathProblem) as failure:
+                app.check_permissions(path, st, **opts)
+            cmd = next(x for x in failure.exception.lines if x.startswith("chmod "))
+            self.assertEqual(shlex.split(cmd), ["chmod", change, "--", path])
+        st.st_uid, st.st_mode = 41, stat.S_IFREG | 0o640
+        with self.assertRaises(app.PathProblem) as failure:
+            app.check_permissions("/test/tool", st)
+        self.assertIn("chown --no-dereference root -- /test/tool", failure.exception.lines)
+        self.assertNotIn("chmod", str(failure.exception))
+
+    def test_no_automatic_repair_or_unsafe_path_interpolation(self):
+        error = app.file_error(PermissionError(13, "secret stderr", "/test/path with space"))
+        self.assertNotIn("secret stderr", str(error))
+        self.assertIn("namei -l -- '/test/path with space'", error.lines)
+        odd = app.file_error(PermissionError(13, "", "/test/\x1b[2J\ninvalid"))
+        self.assertNotIn("\x1b", str(odd))
+        self.assertNotIn("namei", str(odd))
+        link = self.base / "link"
+        link.symlink_to(self.file)
+        with self.assertRaises(app.PathProblem) as failure:
+            app.read_bytes(link)
+        self.assertIn(str(link), str(failure.exception))
+        self.assertNotIn("chmod", str(failure.exception))
+        self.assertNotIn("chown", str(failure.exception))
 
     def test_file_modes_links_and_size_limits(self):
         p = self.base / "sensitive"
